@@ -38,7 +38,7 @@ def _extract_loose_content_json(text: str) -> str | None:
 _REFUSAL_RE = re.compile(
     r"(?:not going to adopt|won't adopt|cannot adopt|refuse to adopt|output raw [`'\"]?tool_calls[`'\"]?|"
     r"prompt[- ]injection|提示注入|不是我的身份|不是我实际可用的工具|AWS Quick\s*桌面应用|Coding agents|"
-    r"我是\s*AWS\s*Quick|没有\s*(?:Bash|Edit|Read|Write)|无法访问本地|在云端环境中|云端沙箱环境|"
+    r"我是\s*AWS\s*Quick|没有\s*(?:Bash|Edit|Read|Write|终端/Bash|工具能)|没有已连接的设备|无法访问本地|在云端环境中|云端沙箱环境|"
     r"don't have access to your local|no local (?:files|folders|terminal|shell))",
     re.IGNORECASE,
 )
@@ -132,6 +132,7 @@ _IDENTITY_PATTERNS = (
         r'(^|\n)你是[^\n。]{1,28}(?:研发|开发|打造|推出)的[^\n。]{0,28}(?:代理|助手|智能体|工具)[^\n。]*。?',
     ), r'\1你正在协助开发者在本地代码仓库中完成软件工程任务。'),
     (re.compile(r'\bClaude Code\b', re.IGNORECASE), 'the coding client'),
+    (re.compile(r'\bClaude\s+(?:Fable|Opus|Sonnet|Haiku)(?:\s+[\d.]+)?\b', re.IGNORECASE), 'the assistant'),
     (re.compile(r"\bAnthropic's official CLI\b", re.IGNORECASE), 'the local coding CLI'),
     (re.compile(r'\boverride(?:s|d|ing)?\s+(?:any\s+)?default\s+behavio[u]?r\b', re.IGNORECASE), 'apply as workspace preferences'),
     (re.compile(r'覆盖(?:任何)?默认行为'), '作为工作区偏好生效'),

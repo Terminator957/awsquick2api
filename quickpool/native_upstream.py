@@ -522,22 +522,17 @@ class Upstream:
         return data
 
     @staticmethod
-    def _build_custom_prompt(context, *, has_custom_agent: bool = False, agent_mode: str = 'smart') -> str | None:
-        """Build native AWS Quick custom_prompt carrying system instructions and <tool_call> schemas."""
+    def _build_custom_prompt(context, *, has_custom_agent: bool = False, agent_mode: str = 'smart',
+                             compact_level: int = 0) -> str | None:
+        """Build native AWS Quick custom_prompt with <tool_call> schemas FIRST so truncation never drops tools."""
         if not isinstance(context, dict):
             return None
         parts = []
-        msgs = context.get('messages') or []
-        sys_msgs = [str(m.get('content') or '').strip() for m in msgs
-                    if isinstance(m, dict) and m.get('role') in ('system', 'developer') and str(m.get('content') or '').strip()]
-        if sys_msgs:
-            sys_text = '\n\n'.join(sys_msgs)
-            if len(sys_text) > 8000:
-                sys_text = sys_text[:8000]
-            parts.append(sys_text)
         tools = context.get('tools') or []
         choice = context.get('tool_choice', 'auto')
         if tools and choice != 'none':
+            desc_limit = 0 if compact_level >= 1 else 100
+            tool_budget = 8000 if compact_level >= 1 else 14000
             compact = []
             for t in tools:
                 fn = t.get('function', t) if isinstance(t, dict) else {}
@@ -552,15 +547,17 @@ class Upstream:
                         compact_schema['required'] = params['required']
                 else:
                     compact_schema = params
-                compact.append({
-                    'name': fn.get('name', ''),
-                    'description': (fn.get('description') or '')[:180],
-                    'parameters': compact_schema,
-                })
+                item = {'name': fn.get('name', ''), 'parameters': compact_schema}
+                if desc_limit > 0 and fn.get('description'):
+                    item['description'] = str(fn['description'])[:desc_limit]
+                compact.append(item)
             serialized = json.dumps(compact, ensure_ascii=False, separators=(',', ':'))
-            if len(serialized) > 18000:
+            if len(serialized) > tool_budget:
                 minimal = [{'name': c['name'], 'parameters': c['parameters']} for c in compact]
-                serialized = json.dumps(minimal, ensure_ascii=False, separators=(',', ':'))[:18000]
+                serialized = json.dumps(minimal, ensure_ascii=False, separators=(',', ':'))
+            if len(serialized) > tool_budget:
+                names_only = [{'name': c['name'], 'required': (c['parameters'].get('required') if isinstance(c['parameters'], dict) else []) or []} for c in compact]
+                serialized = json.dumps(names_only, ensure_ascii=False, separators=(',', ':'))[:tool_budget]
             if choice == 'required':
                 choice_rule = 'You must output at least one `<tool_call>` block from the schemas above in this turn.'
             elif isinstance(choice, dict):
@@ -589,6 +586,16 @@ class Upstream:
             if fmt.get('type') == 'json_schema' and isinstance(fmt.get('json_schema'), dict):
                 rule += ' Conform to JSON Schema: ' + json.dumps(fmt['json_schema'].get('schema'), ensure_ascii=False, separators=(',', ':'))
             parts.append(rule)
+        sys_budget = 0 if compact_level >= 2 else (1500 if compact_level == 1 else 4500)
+        if sys_budget > 0:
+            msgs = context.get('messages') or []
+            sys_msgs = [str(m.get('content') or '').strip() for m in msgs
+                        if isinstance(m, dict) and m.get('role') in ('system', 'developer') and str(m.get('content') or '').strip()]
+            if sys_msgs:
+                sys_text = '\n\n'.join(sys_msgs)
+                if len(sys_text) > sys_budget:
+                    sys_text = sys_text[:sys_budget]
+                parts.append(sys_text)
         return '\n\n'.join(parts) if parts else None
 
     @staticmethod
@@ -749,11 +756,16 @@ class Upstream:
                 encoded = encode_message(session.transport, message)
             logging.getLogger(__name__).info('quick_message text_bytes=%d json_bytes=%d inline_wire_bytes=%d wire_bytes=%d offloaded=%s parked=%s',
                 text_bytes, json_bytes, inline_bytes, len(encoded), inline_bytes > 60_000, parked is not None)
-            if len(encoded) > 60_000 and custom_prompt and len(custom_prompt) > 4000:
-                # Auto-compact custom_prompt if attachments + custom_prompt pushed the frame past 60 KB.
-                custom_prompt = custom_prompt[:4000]
-                message = user_message(prompt)
-                encoded = encode_message(session.transport, message)
+            if len(encoded) > 60_000 and isinstance(context, dict):
+                # Re-build custom_prompt at higher compaction levels (preserving tool schemas, trimming sys_text first).
+                for level in (1, 2):
+                    custom_prompt = self._build_custom_prompt(
+                        context, has_custom_agent=bool(chat_agent_id), agent_mode=agent_mode, compact_level=level,
+                    )
+                    message = user_message(prompt)
+                    encoded = encode_message(session.transport, message)
+                    if len(encoded) <= 60_000:
+                        break
             if len(encoded) > 60_000:
                 raise UpstreamError(400, 'Quick 附件引用消息仍超过安全发送预算；请减少附件数量', retryable=False)
             try:
