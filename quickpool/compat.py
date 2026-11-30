@@ -37,7 +37,8 @@ def _extract_loose_content_json(text: str) -> str | None:
     return _JSON_ESC_RE.sub(_unescape, raw)
 _REFUSAL_RE = re.compile(
     r"(?:not going to adopt|won't adopt|cannot adopt|refuse to adopt|output raw [`'\"]?tool_calls[`'\"]?|"
-    r"prompt[- ]injection|提示注入|不是我的身份|不是我实际可用的工具|AWS Quick\s*桌面应用|Coding agents|"
+    r"prompt[- ]injection|injected prompt|提示注入|不是我的身份|不是我实际可用的工具|AWS Quick\s*桌面应用|Coding agents|"
+    r"I['’]?m\s+AWS\s+Quick|I\s+am\s+AWS\s+Quick|don't have a (?:Bash|Read|Edit|Write) tool|no local device is connected|"
     r"我是\s*AWS\s*Quick|在\s*AWS\s*Quick\s*里|当前这个\s*AWS\s*Quick\s*会话|拿不到那些工具|"
     r"没有\s*(?:Bash|Edit|Read|Write|终端/Bash|工具能)|没有(?:已)?连接(?:的|任何)设备|没有索引到本地文件夹|"
     r"无法访问本地|在云端环境中|云端沙箱环境|"
