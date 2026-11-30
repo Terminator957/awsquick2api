@@ -495,8 +495,32 @@ class Upstream:
         return attachments
 
     @staticmethod
+    def _format_history_tool_calls(tool_calls) -> str:
+        blocks = []
+        for tc in tool_calls or ():
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get('function') if isinstance(tc.get('function'), dict) else tc
+            name = str(fn.get('name') or '').strip()
+            if not name:
+                continue
+            args = fn.get('arguments', {})
+            if isinstance(args, str):
+                try:
+                    parsed = json.loads(args)
+                    args = parsed if isinstance(parsed, dict) else {'input': args}
+                except ValueError:
+                    args = {'input': args}
+            elif not isinstance(args, dict):
+                args = {} if args is None else {'input': args}
+            cid = str(tc.get('id') or '').strip()
+            block = f'<tool_call>{json.dumps({"name": name, "arguments": args}, ensure_ascii=False, separators=(",", ":"))}</tool_call>'
+            blocks.append(f'[call_id={cid}]\n{block}' if cid else block)
+        return '\n'.join(blocks)
+
+    @staticmethod
     def _render_context_txt(payload_obj, *, continuation=False) -> bytes:
-        """Render ONLY past conversation turns as plain reference text (never embed system/tool instructions in attachments)."""
+        """Render ONLY past conversation turns as plain reference text using consistent <tool_call> formatting."""
         if not isinstance(payload_obj, dict):
             return str(payload_obj).encode('utf-8')
         msgs = payload_obj.get('messages') or []
@@ -511,10 +535,10 @@ class Upstream:
             if m.get('name'):
                 meta.append(f"name={m['name']}")
             header = f'[Turn {idx} · {role}' + (f' ({", ".join(meta)})' if meta else '') + ']'
-            body = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+            body = content if isinstance(content, str) else ('' if content is None else json.dumps(content, ensure_ascii=False))
             if m.get('tool_calls'):
-                tc = json.dumps(m['tool_calls'], ensure_ascii=False, separators=(',', ':'))
-                body = (body + '\n' if body else '') + f'tool_calls={tc}'
+                tc_text = Upstream._format_history_tool_calls(m['tool_calls'])
+                body = (body + '\n' if body else '') + tc_text
             lines.append(f'{header}\n{body}')
         data = '\n\n'.join(lines).encode('utf-8')
         if len(data) > 5 * 1024 * 1024:

@@ -38,7 +38,9 @@ def _extract_loose_content_json(text: str) -> str | None:
 _REFUSAL_RE = re.compile(
     r"(?:not going to adopt|won't adopt|cannot adopt|refuse to adopt|output raw [`'\"]?tool_calls[`'\"]?|"
     r"prompt[- ]injection|提示注入|不是我的身份|不是我实际可用的工具|AWS Quick\s*桌面应用|Coding agents|"
-    r"我是\s*AWS\s*Quick|没有\s*(?:Bash|Edit|Read|Write|终端/Bash|工具能)|没有已连接的设备|无法访问本地|在云端环境中|云端沙箱环境|"
+    r"我是\s*AWS\s*Quick|在\s*AWS\s*Quick\s*里|当前这个\s*AWS\s*Quick\s*会话|拿不到那些工具|"
+    r"没有\s*(?:Bash|Edit|Read|Write|终端/Bash|工具能)|没有(?:已)?连接(?:的|任何)设备|没有索引到本地文件夹|"
+    r"无法访问本地|在云端环境中|云端沙箱环境|"
     r"don't have access to your local|no local (?:files|folders|terminal|shell))",
     re.IGNORECASE,
 )
@@ -186,10 +188,36 @@ def validate_schema(schema):
         raise CompatibilityError('JSON Schema 无效或含不受支持的外部引用') from None
 
 
-def check_instance(instance, schema):
+def _strip_optional_nulls(instance, schema):
+    """Drop None values for non-required object properties when schema does not allow null."""
+    if not isinstance(instance, dict) or not isinstance(schema, dict):
+        return instance
+    props = schema.get('properties')
+    if not isinstance(props, dict):
+        return instance
+    required = set(schema.get('required') or ())
+    cleaned = dict(instance)
+    for k, v in list(cleaned.items()):
+        if v is None and k not in required and k in props:
+            ps = props[k]
+            if isinstance(ps, dict):
+                t = ps.get('type')
+                allows_null = t == 'null' or (isinstance(t, list) and 'null' in t) or any(
+                    isinstance(sub, dict) and sub.get('type') == 'null'
+                    for key in ('anyOf', 'oneOf') for sub in (ps.get(key) or ())
+                )
+                if not allows_null:
+                    cleaned.pop(k, None)
+    return cleaned
+
+
+def check_instance(instance, schema, *, label: str = ''):
     try:
         Draft202012Validator(schema, registry=Registry()).validate(instance)
-    except (ValidationError, SchemaError, Unresolvable, ValueError, TypeError, RecursionError):
+    except (ValidationError, SchemaError, Unresolvable, ValueError, TypeError, RecursionError) as exc:
+        logging.getLogger(__name__).warning(
+            'compat_schema_mismatch label=%s err=%s', label or 'json_schema', str(exc)[:200],
+        )
         raise CompatibilityError('Quick 回复不符合请求的 JSON Schema') from None
 
 
@@ -396,7 +424,9 @@ class Prepared:
                         arguments = {}
                     if not isinstance(arguments,dict):
                         raise CompatibilityError('Quick 工具参数必须为 JSON 对象')
-                    check_instance(arguments, self.functions[name].get('parameters', {'type':'object'}))
+                    param_schema = self.functions[name].get('parameters', {'type':'object'})
+                    arguments = _strip_optional_nulls(arguments, param_schema)
+                    check_instance(arguments, param_schema, label=f'tool:{name}')
                     converted.append({'id':'call_'+uuid.uuid4().hex, 'type':'function',
                         'function':{'name':name,'arguments':json.dumps(arguments,ensure_ascii=False)}})
                 message = {'role':'assistant','content':commentary, 'tool_calls':converted}
