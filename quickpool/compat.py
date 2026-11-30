@@ -27,10 +27,14 @@ _CLOUD_REFUSAL_RE = re.compile(
     r"当前会话运行在云端|"
     r"在云端执行的.{0,12}无法直接访问|"
     r"没有连接到任何设备|"
+    r"没有连上.{0,12}设备|"
     r"没有任何设备在线|"
     r"没有检测到任何已连接的设备|"
     r"当前没有可连接的设备|"
     r"没有终端/Bash\s*工具|"
+    r"AWS\s*Quick\s*桌面(?:端|应用)|"
+    r"这不是我已验证的工具通道|"
+    r"没有能直接访问.{0,40}连接工具|"
     r"不会使用那套.{0,6}本地工具调用.{0,6}协议"
     r")",
     re.IGNORECASE,
@@ -138,7 +142,7 @@ def _extract_xml_tool_calls(text: str) -> tuple[list[dict], str | None] | None:
         if inner.startswith('```') and inner.endswith('```'):
             inner = inner.split('\n', 1)[-1].rsplit('```', 1)[0].strip()
         try:
-            obj = json.loads(inner)
+            obj = json.loads(inner, strict=False)
         except ValueError:
             raise CompatibilityError('Quick 工具调用 JSON 格式无效') from None
         if isinstance(obj, list):

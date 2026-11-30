@@ -256,6 +256,7 @@ class Upstream:
     @staticmethod
     def _offload_prompt(context, encode_fn, *, continuation=False, has_custom_prompt=False):
         if has_custom_prompt:
+            from .compat import _format_conversation_turns
             if continuation:
                 base = 'Continue the conversation using the incremental messages attached in api-context.json and respond to the latest user message.'
                 header = base + '\n\nRecent incremental turns:\n'
@@ -271,14 +272,14 @@ class Upstream:
                 c = copy.get('content')
                 if isinstance(c, str) and len(c) > limit:
                     copy['content'] = c[:limit // 2] + f'\n...[truncated {len(c) - limit} chars; full text in api-context.json]...\n' + c[-limit // 2:]
-                candidate = [(idx, copy)] + selected
-                body = '\n'.join(f'[{i}] ' + json.dumps(item, ensure_ascii=False, separators=(',', ':')) for i, item in candidate)
+                candidate = [copy] + selected
+                body = _format_conversation_turns(candidate)
                 if len(encode_fn(header + body)) <= 56_000:
                     selected = candidate
                 else:
                     break
             if selected:
-                body = '\n'.join(f'[{i}] ' + json.dumps(item, ensure_ascii=False, separators=(',', ':')) for i, item in selected)
+                body = _format_conversation_turns(selected)
                 if len(encode_fn(header + body)) <= 58_000:
                     return header + body
             return base
