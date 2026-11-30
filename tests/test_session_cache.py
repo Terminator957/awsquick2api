@@ -265,7 +265,7 @@ async def test_reused_stream_sends_only_delta_and_uploads_only_with_new_image(na
     conversation_connect, message = native.connections[0].sent[2:]
     assert conversation_connect['payload']['session_id'] == message['payload']['thread_id'] == 'reused'
     prompt = message['payload']['text']
-    assert '<tool_call>' in prompt and 'follow-up turn' in prompt
+    assert 'adapter_instructions' in prompt and '{"tool_calls":[...]}' in prompt and '{"content":' in prompt
     for item in conversation['messages'][3:]:
         if item['role'] != 'system':
             assert f"[{item['role']}]\n" + json.dumps(item, ensure_ascii=False, separators=(',', ':')) in prompt
@@ -284,14 +284,12 @@ async def test_large_delta_offloads_only_incremental_messages(native, conversati
                 reuse_thread_id='reused', delta_offset=3)]
     assert result == ['OK']
     [(thread, [document])] = native.uploads
-    assert thread == 'reused' and document['name'] == 'conversation-context.txt'
-    doc_txt = document['data'].decode('utf-8')
-    assert 'NEW_USER_QUESTION' in doc_txt and 'SECOND_TOOL_RESULT' in doc_txt
-    assert 'OLD_USER_QUESTION' not in doc_txt
+    assert thread == 'reused' and document['name'] == 'api-context.json'
+    assert json.loads(document['data']) == {**conversation, 'messages': conversation['messages'][3:]}
     [socket] = native.connections
     payload = socket.sent[-1]['payload']
     assert socket.wire_bytes <= 60_000
-    assert payload['attachments'][0]['name'] == 'conversation-context.txt'
+    assert payload['attachments'][0]['name'] == 'api-context.json'
     assert 'NEW_USER_QUESTION' in payload['text'] and 'SECOND_TOOL_RESULT' in payload['text']
     for omitted in ('OLD_SYSTEM_RULE', 'OLD_USER_QUESTION', 'OLD_ASSISTANT_REPLY', 'DELTA_SYSTEM_RULE',
                     'TOOL_SCHEMA_MARKER'):
@@ -318,8 +316,7 @@ async def test_reuse_error_before_first_output_invalidates_and_resends_full_prom
     thread = fresh.sent[-1]['payload']['thread_id']
     assert thread != 'reused'
     assert fresh.sent[2]['payload']['session_id'] == fresh.sent[3]['payload']['session_id'] == thread
-    assert 'OLD_USER_QUESTION' in fresh.sent[-1]['payload']['text']
-    assert 'OLD_SYSTEM_RULE' in (fresh.sent[-1]['payload']['custom_prompt'] or '')
+    assert fresh.sent[-1]['payload']['text'] == full_prompt
 
 
 @pytest.mark.parametrize('outcome,attempts', [('reject', 2), ('partial', 1)])
@@ -349,7 +346,7 @@ async def test_invalid_delta_offset_uses_existing_fresh_path(native, conversatio
     [socket] = native.connections
     assert socket.sent[2]['type'] == 'session_create'
     assert socket.sent[-1]['payload']['thread_id'] != 'reused'
-    assert 'NEW_USER_QUESTION' in socket.sent[-1]['payload']['text']
+    assert socket.sent[-1]['payload']['text'] == 'FULL'
 
 
 def test_sqlite_persistence_survives_restart(tmp_path):

@@ -152,9 +152,9 @@ async def test_stream_offloads_by_encoded_bytes_without_truncation(monkeypatch, 
         assert uploaded[0]['data']==b'fixture_image'
         assert message['payload']['attachments'][0]['type']=='image'
     if offload:
-        assert prompt in documents[0]['data'].decode('utf-8')
-        assert documents[0]['mimeType']=='text/plain'
-        assert message['payload']['attachments'][-1]['name']=='conversation-context.txt'
+        assert json.loads(documents[0]['data']) == context
+        assert documents[0]['mimeType']=='application/json'
+        assert message['payload']['attachments'][-1]['name']=='api-context.json'
     else:
         assert message['payload']['text']==prompt
 
@@ -199,7 +199,7 @@ def test_request_body_limit_remains_bounded(gateway):
 
 def test_invalid_tool_json_is_not_an_account_failure(gateway):
     client, app, _, key, _ = gateway
-    account=add(gateway,state='ready',behavior={'reply':'{"tool_calls": invalid'})
+    account=add(gateway,state='ready',behavior={'reply':'Not a JSON response'})
     response=client.post('/v1/messages',headers=key,json={'model':'amazon-smart','max_tokens':100,
         'messages':[{'role':'user','content':'hi'}], 'tools':[{'name':'check','input_schema':{'type':'object'}}]})
     assert response.status_code==502
@@ -258,16 +258,12 @@ async def test_offload_includes_inline_recent_turns_and_multiline_attachment(mon
     raw, message = next((raw, e) for raw, e in sent if e['type'] == 'user_message')
     assert len(raw) <= 60000
     inline_text = message['payload']['text']
-    custom_prompt = message['payload']['custom_prompt'] or ''
     assert 'LATEST_USER_QUESTION_MARKER' in inline_text
-    assert 'EditFile' in custom_prompt
-    assert 'SYSTEM_RULE_MARKER' in custom_prompt
+    assert 'EditFile' in inline_text
+    assert 'SYSTEM_RULE_MARKER' in inline_text
     assert 'WITHOUT calling file_read or run_python' in inline_text
     assert uploaded and b'\n' in uploaded[0]['data']
-    uploaded_txt = uploaded[0]['data'].decode('utf-8')
-    assert 'LATEST_USER_QUESTION_MARKER' in uploaded_txt
-    assert 'SYSTEM_RULE_MARKER' not in uploaded_txt
-    assert 'EditFile' not in uploaded_txt
+    assert json.loads(uploaded[0]['data']) == context
 
 
 @pytest.mark.parametrize('event_type,expected_status,expected_text', [

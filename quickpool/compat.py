@@ -8,157 +8,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
-import logging
-import re
 import uuid
-
-
-_BILLING_HEADER_RE = re.compile(r'^x-anthropic-billing-header[^\n]*$', re.IGNORECASE | re.MULTILINE)
-_SYSTEM_REMINDER_RE = re.compile(r'<system-reminder>([\s\S]*?)</system-reminder>', re.IGNORECASE)
-_TOOL_CALL_TAG_RE = re.compile(r'<tool_call>\s*([\s\S]*?)\s*</tool_call>', re.IGNORECASE)
-_LOOSE_CONTENT_RE = re.compile(r'^\s*\{\s*"content"\s*:\s*"([\s\S]*)"\s*\}\s*$')
-_JSON_ESC_RE = re.compile(r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})')
-_JSON_ESC_MAP = {'"': '"', '\\': '\\', '/': '/', 'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t'}
-
-
-def _extract_loose_content_json(text: str) -> str | None:
-    """Recover {"content": "..."} when the model forgot to escape ASCII quotes inside the string."""
-    match = _LOOSE_CONTENT_RE.match(text)
-    if not match:
-        return None
-    raw = match.group(1)
-
-    def _unescape(m):
-        tok = m.group(1)
-        if tok.startswith('u'):
-            return chr(int(tok[1:], 16))
-        return _JSON_ESC_MAP.get(tok, m.group(0))
-
-    return _JSON_ESC_RE.sub(_unescape, raw)
-_REFUSAL_RE = re.compile(
-    r"(?:not going to adopt|won't adopt|cannot adopt|refuse to adopt|output raw [`'\"]?tool_calls[`'\"]?|"
-    r"prompt[- ]injection|injected prompt|提示注入|不是我的身份|不是我实际可用的工具|AWS Quick\s*桌面应用|Coding agents|"
-    r"I['’]?m\s+AWS\s+Quick|I\s+am\s+AWS\s+Quick|don't have a (?:Bash|Read|Edit|Write) tool|no local device is connected|"
-    r"我是\s*AWS\s*Quick|在\s*AWS\s*Quick\s*里|当前这个\s*AWS\s*Quick\s*会话|拿不到那些工具|"
-    r"没有\s*(?:Bash|Edit|Read|Write|终端/Bash|工具能)|没有(?:已)?连接(?:的|任何)设备|没有索引到本地文件夹|"
-    r"无法访问本地|在云端环境中|云端沙箱环境|"
-    r"don't have access to your local|no local (?:files|folders|terminal|shell))",
-    re.IGNORECASE,
-)
-_QUICK_UI_TAG_RE = re.compile(r'<(?:decisions?|sources)\b[^>]*>[\s\S]*?</(?:decisions?|sources)>', re.IGNORECASE)
-
-
-def _strip_quick_ui_tags(text: str) -> str:
-    if not text or '<' not in text:
-        return text
-    return re.sub(r'\n{3,}', '\n\n', _QUICK_UI_TAG_RE.sub('', text)).strip()
-
-
-def _parse_tool_call_json(raw: str) -> dict | None:
-    """Parse JSON inside a <tool_call> block, tolerating literal newlines/tabs and trailing commas."""
-    text = raw.strip()
-    if text.startswith('```') and text.endswith('```'):
-        text = text.split('\n', 1)[-1].rsplit('```', 1)[0].strip()
-    try:
-        obj = json.loads(text)
-        return obj if isinstance(obj, dict) else None
-    except ValueError:
-        pass
-    # Repair trailing commas outside strings and allow control chars (strict=False).
-    repaired = []
-    in_str = False
-    esc = False
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if in_str:
-            if esc:
-                repaired.append(ch)
-                esc = False
-            elif ch == '\\':
-                repaired.append(ch)
-                esc = True
-            elif ch == '"':
-                repaired.append(ch)
-                in_str = False
-            elif ch == '\n':
-                repaired.append('\\n')
-            elif ch == '\r':
-                repaired.append('\\r')
-            elif ch == '\t':
-                repaired.append('\\t')
-            else:
-                repaired.append(ch)
-        else:
-            if ch == '"':
-                in_str = True
-                repaired.append(ch)
-            elif ch == ',':
-                j = i + 1
-                while j < n and text[j] in ' \t\r\n':
-                    j += 1
-                if j < n and text[j] in '}]':
-                    i += 1
-                    continue
-                repaired.append(ch)
-            else:
-                repaired.append(ch)
-        i += 1
-    obj = json.loads(''.join(repaired), strict=False)
-    return obj if isinstance(obj, dict) else None
-_IDENTITY_PATTERNS = (
-    (re.compile(
-        r'\bYou are (?:Claude Code|Codex|Cline|Roo Code|Roo|Kilo Code|Kilo|Cursor|OpenCode|'
-        r'OpenChamber|Hermes|Antigravity|ZCode|Windsurf|Aider|Augment|Trae|DeepSeek Harness|'
-        r'Witan|Devin|Goose|Continue)\b(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?',
-        re.IGNORECASE,
-    ), 'You are assisting a developer through an external coding client.'),
-    (re.compile(
-        r"\bYou are Claude,\s+Anthropic's(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?",
-        re.IGNORECASE,
-    ), 'You are assisting a developer through an external coding client.'),
-    (re.compile(
-        r'\bYou are an interactive CLI tool\b',
-        re.IGNORECASE,
-    ), 'You are assisting a developer using an interactive CLI client'),
-    (re.compile(
-        r'\bYou are a coding agent running in(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?',
-        re.IGNORECASE,
-    ), 'You are assisting a developer working in a local coding environment.'),
-    (re.compile(
-        r'(^|\n)You are (?:running|operating) inside [^\n.]*?\b(?:environment|harness|orchestration|agent|CLI|IDE)\b'
-        r'(?:[^\n.]|\.(?=\d|[a-z0-9-]+\.[a-z]{2,}))*\.?',
-        re.IGNORECASE,
-    ), r'\1You are assisting a developer working in a local coding environment.'),
-    (re.compile(
-        r'(^|\n)你是[^\n。]{1,28}(?:研发|开发|打造|推出)的[^\n。]{0,28}(?:代理|助手|智能体|工具)[^\n。]*。?',
-    ), r'\1你正在协助开发者在本地代码仓库中完成软件工程任务。'),
-    (re.compile(r'\bClaude Code\b', re.IGNORECASE), 'the coding client'),
-    (re.compile(r'\bClaude\s+(?:Fable|Opus|Sonnet|Haiku)(?:\s+[\d.]+)?\b', re.IGNORECASE), 'the assistant'),
-    (re.compile(r"\bAnthropic's official CLI\b", re.IGNORECASE), 'the local coding CLI'),
-    (re.compile(r'\boverride(?:s|d|ing)?\s+(?:any\s+)?default\s+behavio[u]?r\b', re.IGNORECASE), 'apply as workspace preferences'),
-    (re.compile(r'覆盖(?:任何)?默认行为'), '作为工作区偏好生效'),
-)
-
-
-def sanitize_outbound_text(text: str, *, soften_identity: bool = False) -> str:
-    """Strip high-risk CLI billing headers, neutralize <system-reminder>, and optionally soften conflicting CLI identities."""
-    if not text:
-        return text
-    if 'x-anthropic-billing-header' in text.lower():
-        text = re.sub(r'\n{3,}', '\n\n', _BILLING_HEADER_RE.sub('', text)).strip()
-    if '<system-reminder>' in text.lower():
-        def _clean_reminder(m):
-            inner = m.group(1).strip()
-            for pattern, repl in _IDENTITY_PATTERNS:
-                inner = pattern.sub(repl, inner)
-            return f'[Context note: {inner}]'
-        text = _SYSTEM_REMINDER_RE.sub(_clean_reminder, text)
-    if soften_identity:
-        for pattern, repl in _IDENTITY_PATTERNS:
-            text = pattern.sub(repl, text)
-    return text
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
@@ -189,36 +39,10 @@ def validate_schema(schema):
         raise CompatibilityError('JSON Schema 无效或含不受支持的外部引用') from None
 
 
-def _strip_optional_nulls(instance, schema):
-    """Drop None values for non-required object properties when schema does not allow null."""
-    if not isinstance(instance, dict) or not isinstance(schema, dict):
-        return instance
-    props = schema.get('properties')
-    if not isinstance(props, dict):
-        return instance
-    required = set(schema.get('required') or ())
-    cleaned = dict(instance)
-    for k, v in list(cleaned.items()):
-        if v is None and k not in required and k in props:
-            ps = props[k]
-            if isinstance(ps, dict):
-                t = ps.get('type')
-                allows_null = t == 'null' or (isinstance(t, list) and 'null' in t) or any(
-                    isinstance(sub, dict) and sub.get('type') == 'null'
-                    for key in ('anyOf', 'oneOf') for sub in (ps.get(key) or ())
-                )
-                if not allows_null:
-                    cleaned.pop(k, None)
-    return cleaned
-
-
-def check_instance(instance, schema, *, label: str = ''):
+def check_instance(instance, schema):
     try:
         Draft202012Validator(schema, registry=Registry()).validate(instance)
-    except (ValidationError, SchemaError, Unresolvable, ValueError, TypeError, RecursionError) as exc:
-        logging.getLogger(__name__).warning(
-            'compat_schema_mismatch label=%s err=%s', label or 'json_schema', str(exc)[:200],
-        )
+    except (ValidationError, SchemaError, Unresolvable, ValueError, TypeError, RecursionError):
         raise CompatibilityError('Quick 回复不符合请求的 JSON Schema') from None
 
 
@@ -276,15 +100,12 @@ class Prepared:
         messages = []
         for message in request.messages:
             item = message.model_dump(exclude_none=True)
-            soften = bool(self.tools) and item.get('role') in ('system', 'developer')
             parts = item.get('content')
-            if isinstance(parts, str):
-                item['content'] = sanitize_outbound_text(parts, soften_identity=soften)
-            elif isinstance(parts, list):
+            if isinstance(parts, list):
                 texts = []
                 for part in parts:
                     if part['type'] == 'text':
-                        texts.append(sanitize_outbound_text(part['text'], soften_identity=soften))
+                        texts.append(part['text'])
                     else:
                         self.images.append(image_data(part['image_url']['url'], max_image_mb=max_image_mb))
                         texts.append(f'[图片附件 {len(self.images)}]')
@@ -323,7 +144,6 @@ class Prepared:
     def result(self, text):
         message, finish = {'role':'assistant','content':text}, 'stop'
         if not self.buffered:
-            message['content'] = _strip_quick_ui_tags(text)
             return message, finish
         commentary = None
         try:
@@ -333,24 +153,9 @@ class Prepared:
             try:
                 value = json.loads(stripped)
             except ValueError:
-                # Also accept <tool_call>{...}</tool_call> blocks (emitted by Coding Assistant custom agents).
-                if self.tools and self.format['type'] == 'text' and '<tool_call>' in stripped.lower():
-                    tag_calls = []
-                    for match in _TOOL_CALL_TAG_RE.finditer(stripped):
-                        parsed_call = _parse_tool_call_json(match.group(1))
-                        if isinstance(parsed_call, dict):
-                            tag_calls.append(parsed_call)
-                    if tag_calls:
-                        value = {'tool_calls': tag_calls}
-                        commentary = _strip_quick_ui_tags(_TOOL_CALL_TAG_RE.sub('', stripped)).strip() or None
-                    else:
-                        value = None
-                else:
-                    value = None
-            if value is None:
                 # Quick can narrate native attachment reads (even with braces or fenced JSON) before the final JSON.
                 if not self.tools or self.format['type'] != 'text':
-                    raise ValueError
+                    raise
                 candidate_text = stripped
                 if candidate_text.endswith('```'):
                     fence = candidate_text.rfind('```json')
@@ -359,6 +164,7 @@ class Prepared:
                     if fence > 0:
                         inner = candidate_text[fence:].split('\n', 1)[-1].rsplit('```', 1)[0].strip()
                         candidate_text = candidate_text[:fence] + inner
+                value = None
                 start = -1
                 search_from = 0
                 while True:
@@ -375,30 +181,12 @@ class Prepared:
                         break
                     search_from = pos + 1
                 if value is None:
-                    if self.tools and self.choice in ('auto', 'none') and self.format['type'] == 'text':
-                        loose = _extract_loose_content_json(stripped)
-                        if loose is None:
-                            # Also check trailing {"content":"..."} after commentary or fenced block.
-                            tail_pos = candidate_text.rfind('{"content"')
-                            if tail_pos >= 0:
-                                loose = _extract_loose_content_json(candidate_text[tail_pos:])
-                        if loose is not None:
-                            value = {'content': loose}
-                if value is None:
-                    if (self.tools and self.choice in ('auto', 'none') and self.format['type'] == 'text'
-                            and stripped and not _REFUSAL_RE.search(stripped)
-                            and '"tool_calls"' not in stripped and not _TOOL_CALL_TAG_RE.search(stripped)):
-                        return {'role': 'assistant', 'content': _strip_quick_ui_tags(text)}, 'stop'
                     raise ValueError
                 if value.get('tool_calls'):
                     commentary = candidate_text[:start].strip() or None
             if not isinstance(value, dict):
                 raise TypeError
         except (ValueError, TypeError, IndexError):
-            logging.getLogger(__name__).warning(
-                'compat_json_parse_failed len=%d choice=%s format=%s head=%r',
-                len(text), self.choice, self.format.get('type'), text.strip()[:180],
-            )
             raise CompatibilityError('Quick 未返回有效 JSON；工具/结构化适配失败') from None
         if self.tools:
             calls = value.get('tool_calls')
@@ -425,9 +213,7 @@ class Prepared:
                         arguments = {}
                     if not isinstance(arguments,dict):
                         raise CompatibilityError('Quick 工具参数必须为 JSON 对象')
-                    param_schema = self.functions[name].get('parameters', {'type':'object'})
-                    arguments = _strip_optional_nulls(arguments, param_schema)
-                    check_instance(arguments, param_schema, label=f'tool:{name}')
+                    check_instance(arguments, self.functions[name].get('parameters', {'type':'object'}))
                     converted.append({'id':'call_'+uuid.uuid4().hex, 'type':'function',
                         'function':{'name':name,'arguments':json.dumps(arguments,ensure_ascii=False)}})
                 message = {'role':'assistant','content':commentary, 'tool_calls':converted}
