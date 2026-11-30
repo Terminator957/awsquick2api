@@ -209,6 +209,21 @@ def test_invalid_tool_json_is_not_an_account_failure(gateway):
     assert app.state.store.account(account['id'])['failures']==0
 
 
+def test_usage_limit_text_cools_down_account_and_fails_over(gateway):
+    client, app, _, key, _ = gateway
+    acc1 = add(gateway, tenant='a', state='ready', behavior={'reply': "You've reached your usage limit. Check your profile for details."})
+    acc2 = add(gateway, tenant='b', state='ready', behavior={'reply': 'OK from backup account'})
+    app.state.store.patch_account(acc1['id'], {'weight': 10})
+    response = client.post('/v1/messages', headers=key, json={
+        'model': 'claude-opus-5-5', 'max_tokens': 100,
+        'messages': [{'role': 'user', 'content': 'hi'}],
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()['content'][0]['text'] == 'OK from backup account'
+    assert app.state.store.account(acc1['id'])['state'] == 'cooldown'
+    assert app.state.store.account(acc2['id'])['state'] == 'ready'
+
+
 async def test_offload_includes_inline_recent_turns_and_multiline_attachment(monkeypatch):
     import base64
     from contextlib import asynccontextmanager

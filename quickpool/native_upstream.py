@@ -36,6 +36,11 @@ _CONTINUATION = (
     'and history are already in this conversation. Reply only to the latest message. Follow the previous '
     'adapter_instructions and return either {"tool_calls":[...]} or {"content":"your answer"}.'
 )
+_USAGE_LIMIT_RE = re.compile(
+    r"you(?:'ve| have)\s+reached\s+your\s+(?:usage|rate|message)\s+limit",
+    re.IGNORECASE,
+)
+_USAGE_LIMIT_PREFIXES = ("you've reached", "you have reached")
 
 
 def _can_reuse(thread_id, context, offset):
@@ -448,6 +453,7 @@ class Upstream:
             deadline = started_at + timeout_sec
             last_recv_at = started_at
             next_ping_at = started_at + self.app_ping_interval if self.app_ping_interval else float('inf')
+            limit_buf = ''
             while time.monotonic() < deadline:
                 now = time.monotonic()
                 if session.transport == 'gateway' and now >= refresh_at:
@@ -510,10 +516,34 @@ class Upstream:
                                             code=safe_code)
                     update = text.feed(event)
                     if update.delta:
-                        emitted = True
-                        yield update.delta
+                        if not emitted:
+                            limit_buf += update.delta
+                            low = limit_buf.lstrip().lower()
+                            if _USAGE_LIMIT_RE.search(low):
+                                raise UpstreamError(
+                                    429, '账号额度已用尽，自动冷却并切换其他账号',
+                                    retry_after=1800, retryable=True, code='usage_limit',
+                                )
+                            # Hold only while prefix could still grow into a usage-limit notice.
+                            if len(low) < 160 and any(p.startswith(low) or low.startswith(p) for p in _USAGE_LIMIT_PREFIXES):
+                                if not update.done:
+                                    continue
+                            emitted = True
+                            yield limit_buf
+                            limit_buf = ''
+                        else:
+                            yield update.delta
                     if update.done:
                         decoder.finish()
+                        if limit_buf:
+                            if _USAGE_LIMIT_RE.search(limit_buf):
+                                raise UpstreamError(
+                                    429, '账号额度已用尽，自动冷却并切换其他账号',
+                                    retry_after=1800, retryable=True, code='usage_limit',
+                                )
+                            emitted = True
+                            yield limit_buf
+                            limit_buf = ''
                         if not emitted:
                             raise UpstreamError(502, 'Quick 原生流已结束，但没有文本回复')
                         return
