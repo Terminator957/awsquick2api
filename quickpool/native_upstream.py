@@ -688,6 +688,7 @@ class Upstream:
         if parked is not None:
             socket, decoder, session = parked.socket, parked.decoder, parked.session
         else:
+            await self.ws_pool.ensure_headroom(account_id)
             decoder = NativeMessageDecoder(session.transport)
             url, headers = session.connection()
             # AIDP uses browser-style keepalives and doesn't answer WS Ping; Gateway does.

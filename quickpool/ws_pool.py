@@ -26,8 +26,10 @@ class ParkedSocket:
 class WarmWsPool:
     """Keeps idle AWS Quick WebSockets alive between turns so incognito threads can hot-resume."""
 
-    def __init__(self, *, max_sockets: int = 64, max_per_account: int = 12,
-                 idle_ttl: float = 1500.0, ping_interval: float = 25.0):
+    # AWS Quick enforces a hard limit of 5 concurrent active WebSockets per account.
+    # Keep at most 3 parked sockets per account so new cold turns & control sockets always have headroom.
+    def __init__(self, *, max_sockets: int = 48, max_per_account: int = 3,
+                 idle_ttl: float = 900.0, ping_interval: float = 25.0):
         self.max_sockets = max(1, int(max_sockets))
         self.max_per_account = max(1, int(max_per_account))
         self.idle_ttl = float(idle_ttl)
@@ -56,10 +58,25 @@ class WarmWsPool:
             return False
         if getattr(entry.socket, 'close_code', None) is not None:
             return False
+        transport = getattr(entry.socket, 'transport', None)
+        if transport is not None and getattr(transport, 'is_closing', lambda: False)():
+            return False
         state = getattr(entry.socket, 'state', None)
         if state is not None and getattr(state, 'name', '') in ('CLOSING', 'CLOSED'):
             return False
         return True
+
+    async def ensure_headroom(self, account_id: str, *, keep_at_most: int | None = None) -> None:
+        """Evict oldest parked sockets for account_id before opening a new cold WS to avoid AWS's 5-WS cap."""
+        self._prune_dead()
+        limit = max(0, (self.max_per_account - 1) if keep_at_most is None else int(keep_at_most))
+        same_account = [e for e in self._parked.values() if e.account_id == account_id]
+        while len(same_account) > limit:
+            oldest = min(same_account, key=lambda e: e.parked_at)
+            same_account.remove(oldest)
+            dropped = self._drop_sync(oldest.thread_id)
+            if dropped:
+                await _safe_close(dropped.socket)
 
     def _drop_sync(self, thread_id: str) -> ParkedSocket | None:
         entry = self._parked.pop(thread_id, None)
