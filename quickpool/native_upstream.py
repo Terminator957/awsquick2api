@@ -132,7 +132,7 @@ class Upstream:
     async def stream(self, account: dict, messages: list[dict], *, agent_mode='smart', thinking_effort='off',
                      images=None, context=None, reuse_thread_id: str | None = None, delta_offset: int = 0,
                      state_out: dict | None = None, stream_timeout_sec: int = 300,
-                     web_search_enabled: bool = False):
+                     web_search_enabled: bool = False, custom_prompt: str | None = None):
         refreshed = False
         try:
             while True:
@@ -145,7 +145,7 @@ class Upstream:
                             thinking_effort=thinking_effort, images=images, context=context,
                             reuse_thread_id=reuse_thread_id, delta_offset=delta_offset,
                             state_out=state_out, stream_timeout_sec=stream_timeout_sec,
-                            web_search_enabled=web_search_enabled,
+                            web_search_enabled=web_search_enabled, custom_prompt=custom_prompt,
                         ):
                             emitted = True
                             yield text
@@ -254,7 +254,34 @@ class Upstream:
         return attachments
 
     @staticmethod
-    def _offload_prompt(context, encode_fn, *, continuation=False):
+    def _offload_prompt(context, encode_fn, *, continuation=False, has_custom_prompt=False):
+        if has_custom_prompt:
+            if continuation:
+                base = 'Continue the conversation using the incremental messages attached in api-context.json and respond to the latest user message.'
+                header = base + '\n\nRecent incremental turns:\n'
+            else:
+                base = 'The conversation history is attached in api-context.json. Continue the conversation and respond to the latest user message.'
+                header = base + '\n\nRecent conversation turns:\n'
+            ctx_msgs = context.get('messages') or [] if isinstance(context, dict) else []
+            conv_msgs = [m for m in ctx_msgs if isinstance(m, dict) and m.get('role') not in ('system', 'developer')]
+            selected = []
+            for idx in range(len(conv_msgs) - 1, -1, -1):
+                limit = 10000 if idx >= len(conv_msgs) - 2 else 3000
+                copy = dict(conv_msgs[idx])
+                c = copy.get('content')
+                if isinstance(c, str) and len(c) > limit:
+                    copy['content'] = c[:limit // 2] + f'\n...[truncated {len(c) - limit} chars; full text in api-context.json]...\n' + c[-limit // 2:]
+                candidate = [(idx, copy)] + selected
+                body = '\n'.join(f'[{i}] ' + json.dumps(item, ensure_ascii=False, separators=(',', ':')) for i, item in candidate)
+                if len(encode_fn(header + body)) <= 56_000:
+                    selected = candidate
+                else:
+                    break
+            if selected:
+                body = '\n'.join(f'[{i}] ' + json.dumps(item, ensure_ascii=False, separators=(',', ':')) for i, item in selected)
+                if len(encode_fn(header + body)) <= 58_000:
+                    return header + body
+            return base
         base = (
             'The complete API request is attached in api-context.json (messages preserve roles, order and tool call '
             'IDs; tools are external client functions). Follow system/developer messages and adapter_instructions, '
@@ -344,7 +371,7 @@ class Upstream:
     async def _stream(self, session, account_id, messages, *, agent_mode='smart', thinking_effort='off',
                       images=None, context=None, reuse_thread_id: str | None = None, delta_offset: int = 0,
                       state_out: dict | None = None, stream_timeout_sec: int = 300,
-                      web_search_enabled: bool = False):
+                      web_search_enabled: bool = False, custom_prompt: str | None = None):
         reuse = _can_reuse(reuse_thread_id, context, delta_offset)
         thread_id = reuse_thread_id if reuse else str(uuid.uuid4())
         if state_out is not None:
@@ -354,9 +381,13 @@ class Upstream:
         url, headers = session.connection()
         if reuse:
             delta_msgs = context['messages'][delta_offset:]
-            visible_delta = [m for m in delta_msgs if m['role'] != 'system']
-            prompt = _CONTINUATION + '\n\n' + '\n\n'.join(
-                f"[{m['role']}]\n{json.dumps(m, ensure_ascii=False, separators=(',', ':'))}" for m in visible_delta)
+            visible_delta = [m for m in delta_msgs if m['role'] not in ('system', 'developer')]
+            if custom_prompt:
+                from .compat import _format_conversation_turns
+                prompt = _format_conversation_turns(visible_delta)
+            else:
+                prompt = _CONTINUATION + '\n\n' + '\n\n'.join(
+                    f"[{m['role']}]\n{json.dumps(m, ensure_ascii=False, separators=(',', ':'))}" for m in visible_delta)
             if images and not any('[图片附件' in (m.get('content') or '') for m in visible_delta):
                 images = None
         else:
@@ -382,7 +413,7 @@ class Upstream:
             def user_message(text):
                 return build_user_message(text, thread_id, agent_mode=agent_mode, thinking_effort=thinking_effort,
                     attachments=attachments, outpost_id=session.outpost_id, app_version=CLIENT_VERSION,
-                    web_search_enabled=web_search_enabled)
+                    custom_prompt=custom_prompt, web_search_enabled=web_search_enabled)
             message = user_message(prompt)
             encoded = encode_message(session.transport, message)
             inline_bytes = len(encoded)
@@ -394,13 +425,16 @@ class Upstream:
                     payload_obj = {**context, 'messages': delta_msgs}
                 else:
                     payload_obj = context if context is not None else {'messages': messages}
+                if custom_prompt and isinstance(payload_obj, dict):
+                    clean_msgs = [m for m in (payload_obj.get('messages') or []) if m.get('role') not in ('system', 'developer')]
+                    payload_obj = {'messages': clean_msgs}
                 document = json.dumps(payload_obj, ensure_ascii=False, indent=1).encode('utf-8')
                 if len(document) > 5 * 1024 * 1024:
                     document = json.dumps(payload_obj, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
                 attachments += await self.upload_files(session, [{'data': document, 'name': 'api-context.json',
                     'mimeType': 'application/json', 'type': 'file'}], thread_id)
                 prompt = self._offload_prompt(payload_obj, lambda p: encode_message(session.transport, user_message(p)),
-                                              continuation=reuse)
+                                              continuation=reuse, has_custom_prompt=bool(custom_prompt))
                 message = user_message(prompt)
                 encoded = encode_message(session.transport, message)
             logging.getLogger(__name__).info('quick_message text_bytes=%d json_bytes=%d inline_wire_bytes=%d wire_bytes=%d offloaded=%s',

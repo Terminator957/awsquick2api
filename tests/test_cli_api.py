@@ -143,8 +143,9 @@ def test_anthropic_server_tools_skipped_and_web_search_bridged(gateway):
     assert resp.status_code == 200, resp.text
     native = next(m['payload'] for m in backend.connections[-1]['socket'].sent if m['type'] == 'user_message')
     assert native['web_search_enabled'] is True
-    assert 'read_file' in native['text']
+    assert 'read_file' in (native.get('custom_prompt') or '')
     assert 'web_search_20250305' not in native['text']
+    assert 'web_search_20250305' not in (native.get('custom_prompt') or '')
 
 
 @pytest.mark.parametrize('protocol', ['responses', 'messages'])

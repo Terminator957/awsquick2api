@@ -411,6 +411,7 @@ def create_app(data_dir: Path | None = None, transport=None, ws_connect=None):
                 state_out=stream_state,
                 stream_timeout_sec=stream_timeout_sec,
                 web_search_enabled=value.web_search_enabled,
+                custom_prompt=prepared.custom_prompt,
             )
             try:
                 first = await anext(iterator)

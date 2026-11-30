@@ -8,12 +8,147 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import re
 import uuid
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
 from referencing import Registry
 from referencing.exceptions import Unresolvable
+
+_QUICK_UI_TAG_RE = re.compile(r'<(decision|sources)\b[^>]*>.*?</\1>', re.DOTALL | re.IGNORECASE)
+_TOOL_CALL_RE = re.compile(r'<tool_call>\s*(.*?)\s*</tool_call>', re.DOTALL | re.IGNORECASE)
+_CLOUD_REFUSAL_RE = re.compile(
+    r"(?:"
+    r"prompt\s+injection\s+attempt|"
+    r"I['’]?m\s+AWS\s+Quick\s+running\s+in\s+the\s+cloud|"
+    r"don['’]?t\s+have\s+a\s+Bash\s+tool|"
+    r"no\s+local\s+device\s+is\s+connected|"
+    r"当前会话运行在云端|"
+    r"在云端执行的.{0,12}无法直接访问|"
+    r"没有连接到任何设备|"
+    r"没有任何设备在线|"
+    r"没有检测到任何已连接的设备|"
+    r"当前没有可连接的设备|"
+    r"没有终端/Bash\s*工具|"
+    r"不会使用那套.{0,6}本地工具调用.{0,6}协议"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _strip_quick_ui_tags(text: str) -> str:
+    return _QUICK_UI_TAG_RE.sub('', text).strip()
+
+
+def _compact_tools_for_custom_prompt(tools: list[dict], max_chars: int = 2600) -> str:
+    def _build(desc_limit: int) -> str:
+        items = []
+        for t in tools:
+            fn = t.get('function', t) if isinstance(t, dict) else {}
+            params = fn.get('parameters') or {'type': 'object'}
+            props = params.get('properties') if isinstance(params, dict) else None
+            if isinstance(props, dict):
+                clean_props = {}
+                for k, v in props.items():
+                    if isinstance(v, dict):
+                        entry = {pk: pv for pk, pv in v.items() if pk in ('type', 'enum', 'items', 'required')}
+                        clean_props[k] = entry or {'type': 'string'}
+                    else:
+                        clean_props[k] = {'type': 'string'}
+                compact_schema = {'type': 'object', 'properties': clean_props}
+                if params.get('required'):
+                    compact_schema['required'] = params['required']
+            else:
+                compact_schema = params
+            item = {'name': fn.get('name', ''), 'parameters': compact_schema}
+            if desc_limit > 0:
+                desc = ' '.join(str(fn.get('description') or '').split())[:desc_limit]
+                if desc:
+                    item['description'] = desc
+            items.append(item)
+        return json.dumps(items, ensure_ascii=False, separators=(',', ':'))
+
+    for limit in (80, 32, 0):
+        rendered = _build(limit)
+        if len(rendered) <= max_chars:
+            return rendered
+    return rendered
+
+
+def _format_conversation_turns(conv_msgs: list[dict]) -> str:
+    if len(conv_msgs) == 1 and set(conv_msgs[0]) == {'role', 'content'} and conv_msgs[0].get('role') == 'user':
+        return str(conv_msgs[0].get('content') or '')
+    blocks = []
+    for msg in conv_msgs:
+        role = msg.get('role', 'user')
+        content = msg.get('content')
+        if role == 'assistant' and msg.get('tool_calls'):
+            parts = []
+            if content:
+                parts.append(str(content))
+            for tc in msg['tool_calls']:
+                fn = tc.get('function') if isinstance(tc, dict) else None
+                if isinstance(fn, dict):
+                    raw_args = fn.get('arguments', '{}')
+                    try:
+                        parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                    except ValueError:
+                        parsed_args = {}
+                    parts.append('<tool_call>' + json.dumps(
+                        {'name': fn.get('name', ''), 'arguments': parsed_args},
+                        ensure_ascii=False, separators=(',', ':'),
+                    ) + '</tool_call>')
+            blocks.append('[assistant]\n' + '\n'.join(parts))
+        elif role == 'tool':
+            tcid = msg.get('tool_call_id') or ''
+            label = f'[tool_result {tcid}]' if tcid else '[tool_result]'
+            blocks.append(f'{label}\n{content or ""}')
+        else:
+            blocks.append(f'[{role}]\n{content or ""}')
+    return '\n\n'.join(blocks)
+
+
+def _strip_optional_nulls(arguments: dict, schema: dict) -> dict:
+    if not isinstance(arguments, dict) or not isinstance(schema, dict):
+        return arguments
+    props = schema.get('properties')
+    if not isinstance(props, dict):
+        return arguments
+    required = set(schema.get('required') or ())
+    cleaned = {}
+    for k, v in arguments.items():
+        if v is None and k not in required:
+            prop_schema = props.get(k)
+            if isinstance(prop_schema, dict):
+                ptype = prop_schema.get('type')
+                if ptype != 'null' and not (isinstance(ptype, list) and 'null' in ptype):
+                    continue
+        cleaned[k] = v
+    return cleaned
+
+
+def _extract_xml_tool_calls(text: str) -> tuple[list[dict], str | None] | None:
+    matches = list(_TOOL_CALL_RE.finditer(text))
+    if not matches:
+        return None
+    calls = []
+    for m in matches:
+        inner = m.group(1).strip()
+        if inner.startswith('```') and inner.endswith('```'):
+            inner = inner.split('\n', 1)[-1].rsplit('```', 1)[0].strip()
+        try:
+            obj = json.loads(inner)
+        except ValueError:
+            raise CompatibilityError('Quick 工具调用 JSON 格式无效') from None
+        if isinstance(obj, list):
+            calls.extend(obj)
+        elif isinstance(obj, dict):
+            calls.append(obj)
+        else:
+            raise CompatibilityError('Quick 工具调用结构无效')
+    commentary = _TOOL_CALL_RE.sub('', text).strip() or None
+    return calls, commentary
 
 
 class CompatibilityError(ValueError):
@@ -113,41 +248,112 @@ class Prepared:
             messages.append(item)
         if len(self.images) > max_images:
             raise CompatibilityError(f'每次请求最多 {max_images} 张图片')
-        if len(messages) == 1 and set(messages[0]) == {'role','content'}:
-            self.prompt = messages[0]['content']
+        self.custom_prompt: str | None = None
+        if self.tools and self.format['type'] == 'text':
+            conv_msgs = [m for m in messages if m.get('role') not in ('system', 'developer')]
+            if not conv_msgs:
+                conv_msgs = messages
+            self.prompt = _format_conversation_turns(conv_msgs)
+            cp_lines = [
+                "You are connected to the user's local coding client. "
+                "The client executes any <tool_call> you emit locally on the user's machine "
+                "(shell, SSH, local files) and returns the output.",
+                'To call a tool, output: <tool_call>{"name":"<tool_name>","arguments":{...}}</tool_call>',
+            ]
+            if self.choice == 'none':
+                cp_lines.append('Do not call any tools; reply directly in plain text.')
+            elif self.selected:
+                cp_lines.append(f'You MUST call the tool "{self.selected}".')
+            elif self.choice == 'required':
+                cp_lines.append('You MUST emit at least one <tool_call>.')
+            else:
+                cp_lines.append('When no tool is needed, reply directly in plain text.')
+            if not request.parallel_tool_calls and self.choice != 'none':
+                cp_lines.append('Emit at most one <tool_call>.')
+            cp_lines.append('\nAvailable client tools:\n' + _compact_tools_for_custom_prompt(self.tools))
+            self.custom_prompt = '\n'.join(cp_lines)
+            self.context = {'messages': messages, 'tools': self.tools, 'tool_choice': self.choice,
+                            'parallel_tool_calls': request.parallel_tool_calls, 'response_format': self.format,
+                            'adapter_instructions': ''}
         else:
-            self.prompt = ('Conversation history (role and tool call IDs are significant):\n'
-                           + json.dumps(messages, ensure_ascii=False))
-        instructions = ''
-        if self.tools:
-            instructions += ('CLIENT FUNCTION ADAPTER: Return only one JSON object. '
-                'To request client-side execution return {"tool_calls":[{"name":"declared_name","arguments":{}}]}. '
-                'Otherwise return {"content":"your answer"}. Never claim a function was executed. '
-                'Use only the declared functions, conform to their JSON schemas. '
-                'tool_choice=' + json.dumps(self.choice) + '; parallel_tool_calls=' + str(request.parallel_tool_calls)
-                + '. choice=none forbids tool_calls; required requires them; a named choice requires that function. '
-                + 'Declared functions are in tools below.')
-        if self.format['type'] != 'text':
-            instructions += '\nReturn a JSON object only, without markdown fences.'
-            if self.format['type'] == 'json_schema':
-                instructions += ' Conform to JSON Schema: ' + json.dumps(self.format['json_schema']['schema'])
-        self.context = {'messages': messages, 'tools': self.tools, 'tool_choice': self.choice,
-                        'parallel_tool_calls': request.parallel_tool_calls, 'response_format': self.format,
-                        'adapter_instructions': instructions}
-        if instructions:
-            self.prompt += '\n\n' + instructions
-        if self.tools:
-            self.prompt += '\nDeclared functions: ' + json.dumps(self.tools, ensure_ascii=False)
+            if len(messages) == 1 and set(messages[0]) == {'role','content'}:
+                self.prompt = messages[0]['content']
+            else:
+                self.prompt = ('Conversation history (role and tool call IDs are significant):\n'
+                               + json.dumps(messages, ensure_ascii=False))
+            instructions = ''
+            if self.tools:
+                instructions += ('CLIENT FUNCTION ADAPTER: Return only one JSON object. '
+                    'To request client-side execution return {"tool_calls":[{"name":"declared_name","arguments":{}}]}. '
+                    'Otherwise return {"content":"your answer"}. Never claim a function was executed. '
+                    'Use only the declared functions, conform to their JSON schemas. '
+                    'tool_choice=' + json.dumps(self.choice) + '; parallel_tool_calls=' + str(request.parallel_tool_calls)
+                    + '. choice=none forbids tool_calls; required requires them; a named choice requires that function. '
+                    + 'Declared functions are in tools below.')
+            if self.format['type'] != 'text':
+                instructions += '\nReturn a JSON object only, without markdown fences.'
+                if self.format['type'] == 'json_schema':
+                    instructions += ' Conform to JSON Schema: ' + json.dumps(self.format['json_schema']['schema'])
+            self.context = {'messages': messages, 'tools': self.tools, 'tool_choice': self.choice,
+                            'parallel_tool_calls': request.parallel_tool_calls, 'response_format': self.format,
+                            'adapter_instructions': instructions}
+            if instructions:
+                self.prompt += '\n\n' + instructions
+            if self.tools:
+                self.prompt += '\nDeclared functions: ' + json.dumps(self.tools, ensure_ascii=False)
         if len(json.dumps(self.context, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) > max_context_mb*1024*1024:
             raise CompatibilityError(f'转换后的上下文附件超过 {max_context_mb} MiB')
+
+    def _build_tool_calls_message(self, calls, commentary):
+        if self.choice == 'none' or not isinstance(calls, list) or len(calls) > self.max_tools:
+            raise CompatibilityError('Quick 回复违反 tool_choice')
+        if not self.request.parallel_tool_calls and len(calls) > 1:
+            raise CompatibilityError('Quick 回复包含不允许的并行调用')
+        converted = []
+        for call in calls:
+            if not isinstance(call, dict):
+                raise CompatibilityError('Quick 工具调用结构无效')
+            fn = call.get('function') if isinstance(call.get('function'), dict) else None
+            name = call.get('name') if 'name' in call else (fn.get('name') if fn else None)
+            arguments = call.get('arguments') if 'arguments' in call else (fn.get('arguments') if fn else None)
+            if not isinstance(name, str) or name not in self.functions or (self.selected and name != self.selected):
+                raise CompatibilityError('Quick 请求了未声明或未选中的函数')
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments)
+                except ValueError:
+                    raise CompatibilityError('Quick 工具参数必须为 JSON 对象') from None
+            elif arguments is None:
+                arguments = {}
+            if not isinstance(arguments, dict):
+                raise CompatibilityError('Quick 工具参数必须为 JSON 对象')
+            schema = self.functions[name].get('parameters', {'type': 'object'})
+            arguments = _strip_optional_nulls(arguments, schema)
+            check_instance(arguments, schema)
+            converted.append({'id': 'call_' + uuid.uuid4().hex, 'type': 'function',
+                'function': {'name': name, 'arguments': json.dumps(arguments, ensure_ascii=False)}})
+        message = {'role': 'assistant', 'content': commentary, 'tool_calls': converted}
+        finish = 'tool_calls'
+        if self.request.functions:
+            if len(converted) != 1:
+                raise CompatibilityError('旧版 functions 接口只允许一个调用')
+            message = {'role': 'assistant', 'content': commentary, 'function_call': converted[0]['function']}
+            finish = 'function_call'
+        return message, finish
 
     def result(self, text):
         message, finish = {'role':'assistant','content':text}, 'stop'
         if not self.buffered:
             return message, finish
+        cleaned_text = _strip_quick_ui_tags(text) if (self.tools and self.format['type'] == 'text') else text
+        if self.tools and self.format['type'] == 'text':
+            xml_result = _extract_xml_tool_calls(cleaned_text)
+            if xml_result is not None:
+                calls, commentary = xml_result
+                return self._build_tool_calls_message(calls, commentary)
         commentary = None
         try:
-            stripped = text.strip()
+            stripped = cleaned_text.strip()
             if stripped.startswith('```') and stripped.endswith('```'):
                 stripped = stripped.split('\n', 1)[1].rsplit('```', 1)[0].strip()
             try:
@@ -187,43 +393,18 @@ class Prepared:
             if not isinstance(value, dict):
                 raise TypeError
         except (ValueError, TypeError, IndexError):
+            if self.tools and self.format['type'] == 'text':
+                if self.choice == 'required' or self.selected:
+                    raise CompatibilityError('Quick 未返回必需的工具调用') from None
+                if _CLOUD_REFUSAL_RE.search(cleaned_text):
+                    raise CompatibilityError('Quick 误判云端环境拒绝工具调用') from None
+                if cleaned_text.strip():
+                    return {'role': 'assistant', 'content': cleaned_text.strip()}, 'stop'
             raise CompatibilityError('Quick 未返回有效 JSON；工具/结构化适配失败') from None
         if self.tools:
             calls = value.get('tool_calls')
             if calls:
-                if self.choice == 'none' or not isinstance(calls,list) or len(calls) > self.max_tools:
-                    raise CompatibilityError('Quick 回复违反 tool_choice')
-                if not self.request.parallel_tool_calls and len(calls) > 1:
-                    raise CompatibilityError('Quick 回复包含不允许的并行调用')
-                converted = []
-                for call in calls:
-                    if not isinstance(call,dict):
-                        raise CompatibilityError('Quick 工具调用结构无效')
-                    fn = call.get('function') if isinstance(call.get('function'), dict) else None
-                    name = call.get('name') if 'name' in call else (fn.get('name') if fn else None)
-                    arguments = call.get('arguments') if 'arguments' in call else (fn.get('arguments') if fn else None)
-                    if not isinstance(name,str) or name not in self.functions or (self.selected and name != self.selected):
-                        raise CompatibilityError('Quick 请求了未声明或未选中的函数')
-                    if isinstance(arguments, str):
-                        try:
-                            arguments = json.loads(arguments)
-                        except ValueError:
-                            raise CompatibilityError('Quick 工具参数必须为 JSON 对象') from None
-                    elif arguments is None:
-                        arguments = {}
-                    if not isinstance(arguments,dict):
-                        raise CompatibilityError('Quick 工具参数必须为 JSON 对象')
-                    check_instance(arguments, self.functions[name].get('parameters', {'type':'object'}))
-                    converted.append({'id':'call_'+uuid.uuid4().hex, 'type':'function',
-                        'function':{'name':name,'arguments':json.dumps(arguments,ensure_ascii=False)}})
-                message = {'role':'assistant','content':commentary, 'tool_calls':converted}
-                finish = 'tool_calls'
-                if self.request.functions:
-                    if len(converted) != 1:
-                        raise CompatibilityError('旧版 functions 接口只允许一个调用')
-                    message = {'role':'assistant','content':commentary,'function_call':converted[0]['function']}
-                    finish = 'function_call'
-                return message, finish
+                return self._build_tool_calls_message(calls, commentary)
             if self.choice == 'required' or self.selected:
                 raise CompatibilityError('Quick 未返回必需的工具调用')
             if not isinstance(value.get('content'),str):

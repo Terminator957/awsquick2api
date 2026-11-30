@@ -110,7 +110,8 @@ def test_prepared_context_keeps_roles_tools_and_large_tool_result():
     assert prepared.context['tools'] == tools
     assert prepared.context['tool_choice'] == 'required'
     assert prepared.context['parallel_tool_calls'] is False
-    assert 'tool_calls' in prepared.context['adapter_instructions']
+    assert '<tool_call>' in (prepared.custom_prompt or '')
+    assert 'check' in (prepared.custom_prompt or '')
 
 
 @pytest.mark.parametrize('prompt,offload,with_image', [('small',False,False), ('a'*43000,False,False),
@@ -199,7 +200,7 @@ def test_request_body_limit_remains_bounded(gateway):
 
 def test_invalid_tool_json_is_not_an_account_failure(gateway):
     client, app, _, key, _ = gateway
-    account=add(gateway,state='ready',behavior={'reply':'Not a JSON response'})
+    account=add(gateway,state='ready',behavior={'reply':'<tool_call>{not valid json</tool_call>'})
     response=client.post('/v1/messages',headers=key,json={'model':'amazon-smart','max_tokens':100,
         'messages':[{'role':'user','content':'hi'}], 'tools':[{'name':'check','input_schema':{'type':'object'}}]})
     assert response.status_code==502

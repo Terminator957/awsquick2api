@@ -113,3 +113,29 @@ def test_tool_calls_reject_non_object_stringified_arguments(bad_args):
     with pytest.raises(CompatibilityError, match='JSON 对象'):
         prepared.result(json.dumps({'tool_calls': [{'name': 'Bash', 'arguments': bad_args}]}))
 
+
+def test_xml_tool_call_with_commentary_and_optional_null():
+    tools = [{'type': 'function', 'function': {'name': 'Read', 'parameters': {
+        'type': 'object', 'properties': {'file_path': {'type': 'string'}, 'offset': {'type': 'integer'}},
+        'required': ['file_path'],
+    }}}]
+    prepared = Prepared(ChatRequest(messages=[{'role': 'user', 'content': 'read a.txt'}], tools=tools))
+    assert prepared.custom_prompt is not None and '<tool_call>' in prepared.custom_prompt
+    assert 'CLIENT FUNCTION ADAPTER' not in prepared.prompt
+    msg, finish = prepared.result('我来读取文件。\n\n<tool_call>{"name":"Read","arguments":{"file_path":"a.txt","offset":null}}</tool_call>')
+    assert finish == 'tool_calls'
+    assert msg['content'] == '我来读取文件。'
+    assert json.loads(msg['tool_calls'][0]['function']['arguments']) == {'file_path': 'a.txt'}
+
+
+def test_plain_text_reply_accepted_for_auto_tools_and_cloud_refusal_rejected():
+    prepared = Prepared(ChatRequest(messages=[{'role': 'user', 'content': '1+1?'}], tools=TOOLS))
+    msg, finish = prepared.result('1+1等于2。')
+    assert finish == 'stop'
+    assert msg['content'] == '1+1等于2。'
+    with pytest.raises(CompatibilityError, match='云端环境'):
+        prepared.result("I'm AWS Quick running in the cloud, I don't have a Bash tool.")
+    with pytest.raises(CompatibilityError, match='云端环境'):
+        prepared.result('当前会话运行在云端，没有连接到任何设备，无法读取本地文件。')
+
+
