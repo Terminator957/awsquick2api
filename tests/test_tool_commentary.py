@@ -137,6 +137,12 @@ def test_plain_text_reply_accepted_for_auto_tools_and_cloud_refusal_rejected():
         prepared.result("I'm AWS Quick running in the cloud, I don't have a Bash tool.")
     with pytest.raises(CompatibilityError, match='云端环境'):
         prepared.result('当前会话运行在云端，没有连接到任何设备，无法读取本地文件。')
+    with pytest.raises(CompatibilityError, match='云端环境'):
+        prepared.result(
+            "No devices are connected to this session, so I can't run git on your Mac directly — "
+            "the Bash/Workflow/Skill tools in that transcript belong to the Claude Code CLI session on your machine, not to me here. "
+            "I can't execute those `<tool_call>` directives myself. Open the AWS Quick desktop app on that Mac and connect it as a device."
+        )
 
 
 def test_quick_option_tags_converted_to_markdown_bullets():
