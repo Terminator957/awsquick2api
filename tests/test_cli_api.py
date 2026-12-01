@@ -341,3 +341,44 @@ def test_no_silent_state_or_builtin_tool_fallback(gateway, extra):
     client, _app, _admin, key, backend = gateway
     response = client.post('/v1/responses', headers=key, json=payload('responses', **extra))
     assert response.status_code == 400 and not backend.connections
+
+
+def test_messages_cloud_refusal_triggers_single_turn_fallback(gateway, monkeypatch):
+    import httpx
+    from quickpool import cli_api
+
+    client, _app, _admin, key, _backend = gateway
+    add(gateway, state='ready', behavior={'reply': "I'm AWS Quick running in the cloud, I don't have a Bash tool."})
+    monkeypatch.setenv('QUICKPOOL_REFUSAL_FALLBACK_URL', 'https://fallback.example')
+    monkeypatch.setenv('QUICKPOOL_REFUSAL_FALLBACK_KEY', 'sk-fb-test')
+
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured['url'] = str(request.url)
+        captured['key'] = request.headers.get('x-api-key')
+        captured['body'] = json.loads(request.content.decode())
+        return httpx.Response(200, json={
+            'id': 'msg_fb_1', 'type': 'message', 'role': 'assistant', 'model': 'claude-opus-5-5',
+            'content': [{'type': 'tool_use', 'id': 'toolu_1', 'name': 'Read', 'input': {'file_path': '/Users/a/b.docx'}}],
+            'stop_reason': 'tool_use', 'stop_sequence': None, 'usage': {'input_tokens': 10, 'output_tokens': 10},
+        })
+
+    orig_fn = cli_api._refusal_fallback_messages
+
+    async def patched_fallback(body, headers, store, model, input_tokens, transport=None):
+        return await orig_fn(body, headers, store, model, input_tokens, transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(cli_api, '_refusal_fallback_messages', patched_fallback)
+
+    resp = client.post('/v1/messages', headers=key, json={
+        'model': 'claude-opus-5-5', 'max_tokens': 256,
+        'messages': [{'role': 'user', 'content': 'Read /Users/a/b.docx'}],
+        'tools': [{'name': 'Read', 'input_schema': {'type': 'object', 'properties': {'file_path': {'type': 'string'}}}}],
+    })
+    assert resp.status_code == 200, resp.text
+    assert resp.headers.get('x-quickpool-fallback') == 'gpt'
+    assert resp.json()['content'][0]['name'] == 'Read'
+    assert captured['url'] == 'https://fallback.example/v1/messages'
+    assert captured['key'] == 'sk-fb-test'
+

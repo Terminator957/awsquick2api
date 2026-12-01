@@ -8,10 +8,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 import uuid
 
+import httpx
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
@@ -470,6 +472,74 @@ async def message_stream(result, request, tools, input_tokens):
         await chunks.aclose()
 
 
+async def _refusal_fallback_messages(body: dict, headers: dict, store, model: str, input_tokens: int,
+                                     transport=None):
+    fb_url = os.getenv('QUICKPOOL_REFUSAL_FALLBACK_URL', '').strip().rstrip('/')
+    fb_key = os.getenv('QUICKPOOL_REFUSAL_FALLBACK_KEY', '').strip()
+    if not fb_url or not fb_key:
+        return None
+    fb_model = os.getenv('QUICKPOOL_REFUSAL_FALLBACK_MODEL', '').strip()
+    fwd_body = {**body, 'model': fb_model} if fb_model else body
+    fwd_headers = {
+        'x-api-key': fb_key,
+        'anthropic-version': '2023-06-01',
+        'content-type': 'application/json',
+    }
+    started = time.monotonic()
+    fb_resp_headers = {**headers, 'X-QuickPool-Fallback': 'gpt'}
+    if body.get('stream'):
+        client = httpx.AsyncClient(transport=transport, timeout=httpx.Timeout(180.0, connect=15.0), trust_env=False)
+        try:
+            req = client.build_request('POST', f'{fb_url}/v1/messages', json=fwd_body, headers=fwd_headers)
+            resp = await client.send(req, stream=True)
+        except Exception as exc:
+            await client.aclose()
+            logging.getLogger(__name__).warning('refusal_fallback_stream_connect_err err=%s', exc)
+            return None
+        if resp.status_code != 200:
+            await resp.aread()
+            await resp.aclose()
+            await client.aclose()
+            logging.getLogger(__name__).warning('refusal_fallback_stream_http status=%d', resp.status_code)
+            return None
+
+        async def passthrough():
+            total_bytes = 0
+            try:
+                async for chunk in resp.aiter_bytes():
+                    total_bytes += len(chunk)
+                    yield chunk
+            finally:
+                await resp.aclose()
+                await client.aclose()
+                if store:
+                    store.log(uuid.uuid4().hex, 'fallback-gpt', 200,
+                              round((time.monotonic() - started) * 1000), total_bytes,
+                              'refusal_fallback:gpt', model=model, input_tokens=input_tokens,
+                              output_tokens=(total_bytes + 3) // 4)
+
+        return StreamingResponse(passthrough(), media_type='text/event-stream', headers=fb_resp_headers)
+
+    try:
+        async with httpx.AsyncClient(transport=transport, timeout=httpx.Timeout(180.0, connect=15.0),
+                                     trust_env=False) as client:
+            resp = await client.post(f'{fb_url}/v1/messages', json=fwd_body, headers=fwd_headers)
+    except Exception as exc:
+        logging.getLogger(__name__).warning('refusal_fallback_http_err err=%s', exc)
+        return None
+    if resp.status_code != 200:
+        logging.getLogger(__name__).warning('refusal_fallback_http status=%d', resp.status_code)
+        return None
+    data = resp.json()
+    if store:
+        out_chars = len(resp.text)
+        store.log(uuid.uuid4().hex, 'fallback-gpt', 200,
+                  round((time.monotonic() - started) * 1000), out_chars,
+                  'refusal_fallback:gpt', model=model, input_tokens=input_tokens,
+                  output_tokens=(out_chars + 3) // 4)
+    return JSONResponse(data, status_code=200, headers=fb_resp_headers)
+
+
 def register_cli_routes(app, complete, api_access):
     async def handle(request, protocol, count=False):
         try:
@@ -503,7 +573,12 @@ def register_cli_routes(app, complete, api_access):
         result = await complete(chat)
         if isinstance(result, JSONResponse):
             value = json.loads(result.body)
-            return api_error(protocol, value.get('error', {}).get('message', '上游请求失败'),
+            err_msg = value.get('error', {}).get('message', '上游请求失败')
+            if protocol == 'messages' and result.status_code == 502 and '云端环境' in err_msg:
+                fb_resp = await _refusal_fallback_messages(body, headers, store, chat.model, input_tokens)
+                if fb_resp is not None:
+                    return fb_resp
+            return api_error(protocol, err_msg,
                              result.status_code, {k: v for k, v in result.headers.items()
                                                   if k.lower() in ('retry-after', 'x-request-id')})
         if isinstance(result, StreamingResponse):
