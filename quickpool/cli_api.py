@@ -529,19 +529,43 @@ async def _refusal_fallback_messages(body: dict, headers: dict, store, model: st
             return None
 
         async def passthrough():
-            total_bytes = 0
+            out_chars = 0
+            out_tokens = 0
+            buf = ''
             try:
                 async for chunk in resp.aiter_bytes():
-                    total_bytes += len(chunk)
                     yield chunk
+                    buf += chunk.decode('utf-8', errors='ignore')
+                    while '\n' in buf:
+                        line, buf = buf.split('\n', 1)
+                        line = line.strip()
+                        if not line.startswith('data:'):
+                            continue
+                        payload = line[5:].strip()
+                        if not payload or payload == '[DONE]':
+                            continue
+                        try:
+                            ev = json.loads(payload)
+                        except ValueError:
+                            continue
+                        ev_type = ev.get('type')
+                        if ev_type == 'content_block_delta':
+                            delta = ev.get('delta') or {}
+                            part = delta.get('text') or delta.get('partial_json') or ''
+                            if isinstance(part, str):
+                                out_chars += len(part)
+                        elif ev_type == 'message_delta':
+                            usage = ev.get('usage') or {}
+                            if isinstance(usage.get('output_tokens'), int):
+                                out_tokens = max(out_tokens, usage['output_tokens'])
             finally:
                 await resp.aclose()
                 await client.aclose()
                 if store:
                     store.log(uuid.uuid4().hex, 'fallback-gpt', 200,
-                              round((time.monotonic() - started) * 1000), total_bytes,
+                              round((time.monotonic() - started) * 1000), out_chars,
                               'refusal_fallback:gpt', model=model, input_tokens=input_tokens,
-                              output_tokens=(total_bytes + 3) // 4)
+                              output_tokens=out_tokens or ((out_chars + 3) // 4))
 
         return StreamingResponse(passthrough(), media_type='text/event-stream', headers=fb_resp_headers)
 

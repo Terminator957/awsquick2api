@@ -625,7 +625,7 @@ function logRows(requests, showAccount) {
     status.textContent = log.status ?? '—';
     const cells = [request];
     if (showAccount) {
-      cells.push(log.account_name ?? '已删除账号');
+      cells.push(log.account_name ?? (log.account_id === 'fallback-gpt' ? 'GPT 兜底' : '已删除账号'));
       cells.push(log.api_key_name ?? (log.api_key_id ? '已删除 Key' : '主 API Key'));
     }
     const effort = log.thinking_effort || '—';
