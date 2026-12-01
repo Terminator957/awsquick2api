@@ -54,9 +54,13 @@ _CLOUD_REFUSAL_RE = re.compile(
 
 _SUSPECT_REFUSAL_RE = re.compile(
     r"(?:"
-    r"aws\s*quick|no\s+(?:local\s+)?devices?|not\s+connected|in\s+the\s+cloud|"
-    r"desktop\s+app|<tool_call>|bash\s+tool|cannot\s+access|can['’]?t\s+(?:access|run|read|execute)|"
-    r"无法访问|无法直接|没有.{0,8}设备|未连接|云端|桌面端|桌面应用|工具通道|没有.{0,8}工具|本地文件"
+    r"aws\s*quick|claude\s+code|coding\s+agent|no\s+(?:local\s+)?devices?|not\s+connected|"
+    r"connected\s+to\s+this|in\s+the\s+cloud|desktop\s+app|<tool_call>|bash\s+tool|"
+    r"untrusted\s+content|fabricated|fake\s+tool|prompt\s+injection|"
+    r"cannot\s+(?:access|drive|execute)|can['’]?t\s+(?:access|run|read|execute|drive)|"
+    r"won['’]?t\s+(?:execute|invoke|pretend)|"
+    r"无法访问|无法直接|无法执行|没有.{0,8}设备|未连接|云端|桌面端|桌面应用|工具通道|"
+    r"没有.{0,8}工具|本地文件|注入|伪造|不可信|不是.{0,8}工具"
     r")",
     re.IGNORECASE,
 )

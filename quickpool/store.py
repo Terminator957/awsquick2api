@@ -17,8 +17,8 @@ from .models import DEFAULT_MODEL, AccountCreate, ApiKeyCreate, UserCreate, acco
 
 _REFUSAL_PUNCT_RE = re.compile(r"[\s\u3000,，.。;；:：!！?？、\-—_()（）\[\]【】\"'“”‘’`~]+")
 _SELF_REFUSAL_MARKER_RE = re.compile(
-    r"(?:我|本会话|当前会话|aws\s*quick|claude\s*code|tool_call|"
-    r"\bi\b|i['’]m|i['’]ve|i\s+don['’]?t|i\s+can['’]?t|my\s+|this\s+session|no\s+(?:local\s+)?devices?|desktop\s+app)",
+    r"(?:我|本(?:次)?会话|当前会话|aws\s*quick|claude\s*code|coding\s+agent|tool_call|"
+    r"\bi\b|i['’]m|i['’]ve|i\s+don['’]?t|i\s+can['’]?t|my\s+|this\s+session|this\s+conversation|no\s+(?:local\s+)?devices?|desktop\s+app)",
     re.IGNORECASE,
 )
 _BUILTIN_REFUSAL_PATTERNS = (
