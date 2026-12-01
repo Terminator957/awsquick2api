@@ -472,6 +472,18 @@ async def message_stream(result, request, tools, input_tokens):
         await chunks.aclose()
 
 
+_FALLBACK_ERROR_MARKERS = (
+    '云端环境',
+    '未返回必需的工具调用',
+    '工具调用',
+    '未返回有效 JSON',
+    '工具参数',
+    '未声明或未选中的函数',
+    'tool_choice',
+    '并行调用',
+)
+
+
 async def _refusal_fallback_messages(body: dict, headers: dict, store, model: str, input_tokens: int,
                                      transport=None):
     settings = store.get_settings() if store else {}
@@ -588,7 +600,7 @@ def register_cli_routes(app, complete, api_access):
             value = json.loads(result.body)
             err_msg = value.get('error', {}).get('message', '上游请求失败')
             if (protocol == 'messages' and result.status_code == 502
-                    and ('云端环境' in err_msg or '未返回必需的工具调用' in err_msg)):
+                    and any(m in err_msg for m in _FALLBACK_ERROR_MARKERS)):
                 fb_resp = await _refusal_fallback_messages(body, headers, store, chat.model, input_tokens)
                 if fb_resp is not None:
                     return fb_resp
