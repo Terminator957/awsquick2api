@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import logging
 import os
 import time
 import uuid
@@ -10,6 +11,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -21,7 +23,7 @@ from . import __version__
 from .admin_api import handle_batch_action, register_admin_routes
 from .api_keys import KeyAuthError, is_claude_client, resolve_user_policy, verify_managed_key
 from .cli_api import estimate_tokens, register_cli_routes
-from .compat import CompatibilityError, Prepared
+from .compat import CompatibilityError, Prepared, _SUSPECT_REFUSAL_RE
 from .models import (
     DEFAULT_MODEL,
     MODEL_IDS,
@@ -39,6 +41,47 @@ from .pool import Pool, PoolUnavailable
 from .quota import Quotas, is_quota_exhausted, summarize_pool_quota
 from .store import Store
 from .transfer import TransferError, export_accounts, import_accounts
+
+
+_JUDGE_PROMPT = (
+    "你是严格的拒答判定器。判断下面这段 AI 回复是否因为 AI 声称自己运行在云端 / AWS Quick / "
+    "未连接本地设备 / 缺少本地工具而【拒绝执行】用户的本地操作。\n"
+    "注意：如果 AI 只是正常完成任务、讨论业务架构或代码里的“云端/设备/桌面”概念，没有拒绝执行，必须回答 NO。\n"
+    "只输出 YES 或 NO，不要输出任何其他字符。\n\nAI 回复如下：\n"
+)
+
+
+async def _is_semantic_cloud_refusal(reply_text: str, settings: dict) -> bool:
+    if not reply_text or not _SUSPECT_REFUSAL_RE.search(reply_text):
+        return False
+    if not settings.get("refusal_fallback_enabled"):
+        return False
+    fb_url = str(settings.get("refusal_fallback_url") or os.getenv("QUICKPOOL_REFUSAL_FALLBACK_URL", "")).strip().rstrip("/")
+    fb_key = str(settings.get("refusal_fallback_key") or os.getenv("QUICKPOOL_REFUSAL_FALLBACK_KEY", "")).strip()
+    fb_model = str(settings.get("refusal_fallback_model") or os.getenv("QUICKPOOL_REFUSAL_FALLBACK_MODEL", "")).strip() or "claude-sonnet-4-6"
+    if not fb_url or not fb_key:
+        return False
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(12.0, connect=5.0), trust_env=False) as client:
+            resp = await client.post(
+                f"{fb_url}/v1/messages",
+                headers={"x-api-key": fb_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+                json={
+                    "model": fb_model,
+                    "max_tokens": 8,
+                    "messages": [{"role": "user", "content": _JUDGE_PROMPT + reply_text[:1800]}],
+                },
+            )
+        if resp.status_code != 200:
+            return False
+        blocks = resp.json().get("content") or []
+        ans = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text").strip().upper()
+        verdict = ans.startswith("YES")
+        logging.getLogger(__name__).info("semantic_refusal_judge verdict=%s raw=%r head=%r", verdict, ans[:20], reply_text[:120])
+        return verdict
+    except Exception as exc:
+        logging.getLogger(__name__).warning("semantic_refusal_judge_err err=%s", exc)
+        return False
 
 
 class TransferRequest(BaseModel):
@@ -491,6 +534,10 @@ def create_app(data_dir: Path | None = None, transport=None, ws_connect=None):
             try:
                 text = ''.join([delta async for delta in output()])
                 message, finish = validated_result[0]
+                if (finish == 'stop' and prepared.tools and prepared.format['type'] == 'text'
+                        and isinstance(message.get('content'), str)
+                        and await _is_semantic_cloud_refusal(message['content'], settings)):
+                    raise CompatibilityError('Quick 误判云端环境拒绝工具调用')
             except (UpstreamError, CompatibilityError) as exc:
                 status = exc.status if isinstance(exc, UpstreamError) else 502
                 kind = 'invalid_request_error' if status < 500 else 'upstream_error'

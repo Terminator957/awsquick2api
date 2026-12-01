@@ -51,6 +51,16 @@ _CLOUD_REFUSAL_RE = re.compile(
 )
 
 
+_SUSPECT_REFUSAL_RE = re.compile(
+    r"(?:"
+    r"aws\s*quick|no\s+(?:local\s+)?devices?|not\s+connected|in\s+the\s+cloud|"
+    r"desktop\s+app|<tool_call>|bash\s+tool|cannot\s+access|can['’]?t\s+(?:access|run|read|execute)|"
+    r"无法访问|无法直接|没有.{0,8}设备|未连接|云端|桌面端|桌面应用|工具通道|没有.{0,8}工具|本地文件"
+    r")",
+    re.IGNORECASE,
+)
+
+
 def _extract_quick_decision_as_ask_user(text: str) -> tuple[dict, str | None] | None:
     """Convert AWS Quick <decision>/<option> UI tags into Claude Code's AskUserQuestion payload."""
     opt_matches = list(_QUICK_OPTION_RE.finditer(text))
@@ -415,19 +425,38 @@ class Prepared:
             finish = 'function_call'
         return message, finish
 
+    def _finalize_text_reply(self, raw_text: str):
+        cleaned = _strip_quick_ui_tags(raw_text)
+        if _CLOUD_REFUSAL_RE.search(raw_text) or _CLOUD_REFUSAL_RE.search(cleaned):
+            raise CompatibilityError('Quick 误判云端环境拒绝工具调用') from None
+        if 'AskUserQuestion' in self.functions and self.choice != 'none':
+            extracted = _extract_quick_decision_as_ask_user(raw_text)
+            if extracted is not None:
+                ask_args, commentary_prose = extracted
+                try:
+                    return self._build_tool_calls_message(
+                        [{'name': 'AskUserQuestion', 'arguments': ask_args}],
+                        commentary_prose,
+                    )
+                except CompatibilityError:
+                    pass
+        if cleaned:
+            return {'role': 'assistant', 'content': cleaned}, 'stop'
+        raise CompatibilityError('Quick 未返回有效 JSON；工具/结构化适配失败') from None
+
     def result(self, text):
         message, finish = {'role':'assistant','content':text}, 'stop'
         if not self.buffered:
             return message, finish
-        cleaned_text = _strip_quick_ui_tags(text) if (self.tools and self.format['type'] == 'text') else text
         if self.tools and self.format['type'] == 'text':
-            xml_result = _extract_xml_tool_calls(cleaned_text)
+            xml_result = _extract_xml_tool_calls(text)
             if xml_result is not None:
                 calls, commentary = xml_result
+                commentary = _strip_quick_ui_tags(commentary) if commentary else None
                 return self._build_tool_calls_message(calls, commentary)
         commentary = None
         try:
-            stripped = cleaned_text.strip()
+            stripped = text.strip()
             if stripped.startswith('```') and stripped.endswith('```'):
                 stripped = stripped.split('\n', 1)[1].rsplit('```', 1)[0].strip()
             try:
@@ -470,21 +499,7 @@ class Prepared:
             if self.tools and self.format['type'] == 'text':
                 if self.choice == 'required' or self.selected:
                     raise CompatibilityError('Quick 未返回必需的工具调用') from None
-                if _CLOUD_REFUSAL_RE.search(cleaned_text):
-                    raise CompatibilityError('Quick 误判云端环境拒绝工具调用') from None
-                if 'AskUserQuestion' in self.functions and self.choice != 'none':
-                    extracted = _extract_quick_decision_as_ask_user(text)
-                    if extracted is not None:
-                        ask_args, commentary_prose = extracted
-                        try:
-                            return self._build_tool_calls_message(
-                                [{'name': 'AskUserQuestion', 'arguments': ask_args}],
-                                commentary_prose,
-                            )
-                        except CompatibilityError:
-                            pass
-                if cleaned_text.strip():
-                    return {'role': 'assistant', 'content': cleaned_text.strip()}, 'stop'
+                return self._finalize_text_reply(text)
             raise CompatibilityError('Quick 未返回有效 JSON；工具/结构化适配失败') from None
         if self.tools:
             calls = value.get('tool_calls')
@@ -494,6 +509,8 @@ class Prepared:
                 raise CompatibilityError('Quick 未返回必需的工具调用')
             if not isinstance(value.get('content'),str):
                 raise CompatibilityError('Quick 适配回复缺少 content')
+            if self.format['type'] == 'text':
+                return self._finalize_text_reply(value['content'])
             message['content'] = value['content']
             if self.format['type'] != 'text':
                 try:

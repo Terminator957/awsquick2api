@@ -210,6 +210,13 @@ def test_quick_option_tags_converted_to_ask_user_question_when_declared():
         {'label': '检查运行状态', 'description': '确认服务是否在线'},
         {'label': '不用，到此为止', 'description': '暂时不动'},
     ]
+    # Also verify JSON-wrapped {"content": "...<option ...>"} is bridged identically
+    json_wrapped = json.dumps({'content': raw}, ensure_ascii=False)
+    msg2, finish2 = prepared.result(json_wrapped)
+    assert finish2 == 'tool_calls'
+    assert msg2['content'] == '结论已整理。'
+    assert msg2['tool_calls'][0]['function']['name'] == 'AskUserQuestion'
+
 
 
 
