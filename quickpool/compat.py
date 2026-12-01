@@ -27,6 +27,7 @@ _CLOUD_REFUSAL_RE = re.compile(
     r"(?:"
     r"prompt\s+injection\s+attempt|"
     r"I['’]?m\s+AWS\s+Quick\s+running\s+in\s+the\s+cloud|"
+    r"我是\s*AWS\s*Quick|"
     r"running\s+in\s+the\s+cloud.{0,40}not\s+on\s+your\s+(?:Mac|machine|computer)|"
     r"don['’]?t\s+have\s+a\s+Bash\s+tool|"
     r"no\s+(?:local\s+)?devices?\s+(?:is|are)\s+connected|"

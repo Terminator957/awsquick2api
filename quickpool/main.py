@@ -68,16 +68,17 @@ async def _is_semantic_cloud_refusal(reply_text: str, settings: dict) -> bool:
                 headers={"x-api-key": fb_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
                 json={
                     "model": fb_model,
-                    "max_tokens": 8,
+                    "max_tokens": 128,
                     "messages": [{"role": "user", "content": _JUDGE_PROMPT + reply_text[:1800]}],
                 },
             )
         if resp.status_code != 200:
+            logging.getLogger(__name__).warning("semantic_refusal_judge_http status=%d", resp.status_code)
             return False
         blocks = resp.json().get("content") or []
         ans = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text").strip().upper()
-        verdict = ans.startswith("YES")
-        logging.getLogger(__name__).info("semantic_refusal_judge verdict=%s raw=%r head=%r", verdict, ans[:20], reply_text[:120])
+        verdict = ans.startswith("YES") or "\nYES" in ans
+        logging.getLogger(__name__).warning("semantic_refusal_judge verdict=%s raw=%r head=%r", verdict, ans[:40], reply_text[:120])
         return verdict
     except Exception as exc:
         logging.getLogger(__name__).warning("semantic_refusal_judge_err err=%s", exc)
