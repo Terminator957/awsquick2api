@@ -35,6 +35,16 @@ class APIKeyPatch(BaseModel):
     user_id: str | None = Field(default=None, max_length=64)
 
 
+class RefusalPatternCreate(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    phrase: str = Field(min_length=8, max_length=80)
+
+
+class RefusalPatternPatch(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    status: Literal['active', 'candidate', 'disabled']
+
+
 class SettingsPatch(BaseModel):
     model_config = ConfigDict(extra='forbid')
     scheduling_strategy: Literal['weighted', 'quota_first', 'round_robin'] | None = None
@@ -149,6 +159,28 @@ def register_admin_routes(app, admin):
                             else cell for cell in cells)
         return Response(output.getvalue(), media_type='text/csv; charset=utf-8',
                         headers={'Content-Disposition': 'attachment; filename=quickpool-logs.csv'})
+
+    @router.get('/refusal-patterns')
+    async def list_refusal_patterns():
+        return {'patterns': app.state.store.list_refusal_patterns()}
+
+    @router.post('/refusal-patterns', status_code=201)
+    async def create_refusal_pattern(payload: RefusalPatternCreate):
+        if not app.state.store.add_refusal_pattern(payload.phrase, active=True):
+            raise HTTPException(400, '规则短句不合法（需 8~80 字符且不含本地路径/后缀）')
+        return {'patterns': app.state.store.list_refusal_patterns()}
+
+    @router.patch('/refusal-patterns/{pattern_id}')
+    async def patch_refusal_pattern(pattern_id: int, payload: RefusalPatternPatch):
+        if not app.state.store.set_refusal_pattern_status(pattern_id, payload.status):
+            raise HTTPException(404, '拒答规则不存在')
+        return {'patterns': app.state.store.list_refusal_patterns()}
+
+    @router.delete('/refusal-patterns/{pattern_id}')
+    async def delete_refusal_pattern(pattern_id: int):
+        if not app.state.store.delete_refusal_pattern(pattern_id):
+            raise HTTPException(404, '拒答规则不存在')
+        return {'patterns': app.state.store.list_refusal_patterns()}
 
     app.include_router(router)
 

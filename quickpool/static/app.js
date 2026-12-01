@@ -401,7 +401,76 @@ function renderSettings({scheduling_strategy, session_cache_ttl, max_attempts, m
   $('#refusal-fallback-model').value = refusal_fallback_model || '';
   $('#settings-form button').disabled = false;
 }
-async function loadSettings() { renderSettings(await api('/api/settings')); }
+async function loadSettings() {
+  renderSettings(await api('/api/settings'));
+  await loadRefusalPatterns();
+}
+
+function renderRefusalPatterns(patterns = []) {
+  const body = $('#refusal-kb-body');
+  const empty = $('#refusal-kb-empty');
+  if (!body) return;
+  const labels = {active: ['生效', 'status-ready'], candidate: ['候选', 'status-cooldown'], disabled: ['已禁用', 'status-disabled']};
+  body.replaceChildren(...patterns.map(item => {
+    const tr = document.createElement('tr');
+    const tdPhrase = document.createElement('td');
+    const main = document.createElement('div');
+    main.textContent = item.phrase;
+    tdPhrase.append(main);
+    if (item.sample) {
+      const sub = document.createElement('div');
+      sub.className = 'secondary';
+      sub.style.fontSize = '12px';
+      sub.textContent = item.sample;
+      tdPhrase.append(sub);
+    }
+    const tdStatus = document.createElement('td');
+    const [txt, cls] = labels[item.status] || [item.status, ''];
+    const badge = document.createElement('span');
+    badge.className = 'pill ' + cls;
+    badge.textContent = txt;
+    tdStatus.append(badge);
+    const tdHits = document.createElement('td');
+    tdHits.textContent = String(item.hits ?? 0);
+    const tdAct = document.createElement('td');
+    tdAct.style.display = 'flex';
+    tdAct.style.gap = '6px';
+    const nextStatus = item.status === 'active' ? 'disabled' : 'active';
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'button compact';
+    toggleBtn.textContent = item.status === 'active' ? '禁用' : '启用';
+    toggleBtn.onclick = async () => {
+      try {
+        const res = await api('/api/refusal-patterns/' + item.id, {method: 'PATCH', body: JSON.stringify({status: nextStatus})});
+        renderRefusalPatterns(res.patterns);
+        toast(nextStatus === 'active' ? '已启用该拒答规则' : '已禁用该拒答规则');
+      } catch (e) { toast(e.message); }
+    };
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'button compact danger';
+    delBtn.textContent = '删除';
+    delBtn.onclick = async () => {
+      try {
+        const res = await api('/api/refusal-patterns/' + item.id, {method: 'DELETE'});
+        renderRefusalPatterns(res.patterns);
+        toast('已删除该拒答规则');
+      } catch (e) { toast(e.message); }
+    };
+    tdAct.append(toggleBtn, delBtn);
+    tr.append(tdPhrase, tdStatus, tdHits, tdAct);
+    return tr;
+  }));
+  if (empty) empty.hidden = !!patterns.length;
+}
+
+async function loadRefusalPatterns() {
+  try {
+    const res = await api('/api/refusal-patterns');
+    renderRefusalPatterns(res.patterns || []);
+  } catch {}
+}
 
 function renderKeys() {
   $('#keys-body').replaceChildren(...state.keys.map(key => {
@@ -901,6 +970,18 @@ $('#settings-form').addEventListener('submit', async event => {
     toast('全局调度设置已保存');
   } catch (error) { toast(error.message); }
   finally { button.disabled = false; }
+});
+$('#refusal-kb-form')?.addEventListener('submit', async event => {
+  event.preventDefault();
+  const input = $('#refusal-kb-input');
+  const phrase = input.value.trim();
+  if (!phrase) return;
+  try {
+    const res = await api('/api/refusal-patterns', {method: 'POST', body: JSON.stringify({phrase})});
+    renderRefusalPatterns(res.patterns);
+    input.value = '';
+    toast('拒答规则已添加并生效');
+  } catch (error) { toast(error.message); }
 });
 $('#create-key').addEventListener('click', () => loadUsers().then(() => openKeyEditor()).catch(error => toast(error.message)));
 $('#create-user').addEventListener('click', () => openUserEditor());

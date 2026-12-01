@@ -15,6 +15,18 @@ from cryptography.fernet import Fernet
 from .api_keys import generate_api_key
 from .models import DEFAULT_MODEL, AccountCreate, ApiKeyCreate, UserCreate, account_number
 
+_REFUSAL_PUNCT_RE = re.compile(r"[\s\u3000,，.。;；:：!！?？、\-—_()（）\[\]【】\"'“”‘’`~]+")
+_SELF_REFUSAL_MARKER_RE = re.compile(
+    r"(?:我|本会话|当前会话|aws\s*quick|claude\s*code|tool_call|"
+    r"\bi\b|i['’]m|i['’]ve|i\s+don['’]?t|i\s+can['’]?t|my\s+|this\s+session|no\s+(?:local\s+)?devices?|desktop\s+app)",
+    re.IGNORECASE,
+)
+
+
+def _norm_refusal_text(text: str) -> str:
+    s = str(text or "").lower().replace("您", "你").replace("’", "'")
+    return _REFUSAL_PUNCT_RE.sub("", s)
+
 
 _API_KEY_SELECT = """
     SELECT k.id, k.name, k.key_prefix, k.notes, k.group_name, k.enabled, k.daily_limit, k.expires_at,
@@ -102,6 +114,9 @@ class Store:
             CREATE TABLE IF NOT EXISTS refusal_patterns (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 phrase TEXT UNIQUE NOT NULL,
+                norm_phrase TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'candidate',
+                sample TEXT NOT NULL DEFAULT '',
                 hits INTEGER NOT NULL DEFAULT 1,
                 created_at REAL NOT NULL,
                 last_hit_at REAL NOT NULL
@@ -136,6 +151,19 @@ class Store:
         if 'user_id' not in key_columns:
             self.db.execute("ALTER TABLE api_keys ADD COLUMN user_id TEXT NOT NULL DEFAULT ''")
         self.db.execute("CREATE INDEX IF NOT EXISTS requests_api_key_created ON requests(api_key_id, created_at)")
+        rp_columns = {row[1] for row in self.db.execute('PRAGMA table_info(refusal_patterns)')}
+        for name, definition in {
+            'norm_phrase': "TEXT NOT NULL DEFAULT ''",
+            'status': "TEXT NOT NULL DEFAULT 'candidate'",
+            'sample': "TEXT NOT NULL DEFAULT ''",
+        }.items():
+            if name not in rp_columns:
+                self.db.execute(f'ALTER TABLE refusal_patterns ADD COLUMN {name} {definition}')
+        for row in self.db.execute("SELECT id, phrase FROM refusal_patterns WHERE norm_phrase=''").fetchall():
+            self.db.execute(
+                "UPDATE refusal_patterns SET norm_phrase=? WHERE id=?",
+                (_norm_refusal_text(row['phrase']), row['id']),
+            )
         self.db.commit()
 
     def _key_file(self, name, factory):
@@ -584,25 +612,27 @@ class Store:
                 "FROM requests WHERE created_at>=?", (time.time() - 86400,)).fetchone()
         return dict(row)
 
-    def _load_refusal_cache(self) -> list[str]:
+    def _load_refusal_cache(self) -> list[tuple[str, str]]:
         cache = getattr(self, "_refusal_cache", None)
         if cache is None:
             with self.lock:
                 rows = self.db.execute(
-                    "SELECT phrase FROM refusal_patterns ORDER BY hits DESC, id DESC LIMIT 500"
+                    "SELECT phrase, norm_phrase FROM refusal_patterns "
+                    "WHERE status='active' ORDER BY hits DESC, id DESC LIMIT 500"
                 ).fetchall()
-            cache = [r["phrase"] for r in rows]
+            cache = [(r["phrase"], r["norm_phrase"] or _norm_refusal_text(r["phrase"])) for r in rows]
             self._refusal_cache = cache
         return cache
 
     def list_refusal_patterns(self) -> list[dict]:
         with self.lock:
             rows = self.db.execute(
-                "SELECT id, phrase, hits, created_at, last_hit_at FROM refusal_patterns ORDER BY hits DESC, id DESC LIMIT 500"
+                "SELECT id, phrase, status, sample, hits, created_at, last_hit_at "
+                "FROM refusal_patterns ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'candidate' THEN 1 ELSE 2 END, hits DESC, id DESC LIMIT 500"
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def add_refusal_pattern(self, phrase: str, *, source_text: str | None = None) -> bool:
+    def add_refusal_pattern(self, phrase: str, *, source_text: str | None = None, active: bool = False) -> bool:
         cleaned = " ".join(str(phrase or "").split()).strip(" \t\r\n\"'“”`")
         if not (8 <= len(cleaned) <= 80):
             return False
@@ -610,22 +640,37 @@ class Store:
         # Never store user-specific paths or filenames as generic refusal patterns.
         if any(bad in low for bad in ("/users/", "/home/", "/tmp/", "/opt/", "c:\\", ".py", ".go", ".js", ".ts", ".docx", ".pdf", ".json")):
             return False
-        if source_text is not None and low not in source_text.lower():
+        if not active and not _SELF_REFUSAL_MARKER_RE.search(cleaned):
             return False
+        norm = _norm_refusal_text(cleaned)
+        if len(norm) < 6:
+            return False
+        if source_text is not None and norm not in _norm_refusal_text(source_text):
+            return False
+        sample = " ".join(str(source_text or "").split())[:160]
         now = time.time()
         with self.lock:
             existing = self.db.execute(
-                "SELECT id FROM refusal_patterns WHERE lower(phrase)=?", (low,)
+                "SELECT id, status, hits FROM refusal_patterns WHERE norm_phrase=? OR lower(phrase)=?",
+                (norm, low),
             ).fetchone()
             if existing:
+                new_hits = existing["hits"] + 1
+                new_status = existing["status"]
+                if active:
+                    new_status = "active"
+                elif new_status == "candidate" and new_hits >= 2:
+                    # Auto-promote candidate to active on 2nd independent confirmation.
+                    new_status = "active"
                 self.db.execute(
-                    "UPDATE refusal_patterns SET hits=hits+1, last_hit_at=? WHERE id=?",
-                    (now, existing["id"]),
+                    "UPDATE refusal_patterns SET hits=?, status=?, last_hit_at=?, sample=CASE WHEN sample='' THEN ? ELSE sample END WHERE id=?",
+                    (new_hits, new_status, now, sample, existing["id"]),
                 )
             else:
                 self.db.execute(
-                    "INSERT INTO refusal_patterns (phrase, hits, created_at, last_hit_at) VALUES (?,?,?,?)",
-                    (cleaned, 1, now, now),
+                    "INSERT INTO refusal_patterns (phrase, norm_phrase, status, sample, hits, created_at, last_hit_at) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (cleaned, norm, "active" if active else "candidate", sample, 1, now, now),
                 )
             self.db.commit()
             self._refusal_cache = None
@@ -634,9 +679,11 @@ class Store:
     def match_refusal_pattern(self, text: str) -> str | None:
         if not text:
             return None
-        low = text.lower()
-        for phrase in self._load_refusal_cache():
-            if phrase.lower() in low:
+        norm_text = _norm_refusal_text(text)
+        if not norm_text:
+            return None
+        for phrase, norm_phrase in self._load_refusal_cache():
+            if norm_phrase and norm_phrase in norm_text:
                 with self.lock:
                     self.db.execute(
                         "UPDATE refusal_patterns SET hits=hits+1, last_hit_at=? WHERE phrase=?",
@@ -645,6 +692,15 @@ class Store:
                     self.db.commit()
                 return phrase
         return None
+
+    def set_refusal_pattern_status(self, pattern_id: int, status: str) -> bool:
+        if status not in ("active", "candidate", "disabled"):
+            return False
+        with self.lock:
+            cur = self.db.execute("UPDATE refusal_patterns SET status=? WHERE id=?", (status, pattern_id))
+            self.db.commit()
+            self._refusal_cache = None
+        return cur.rowcount > 0
 
     def delete_refusal_pattern(self, pattern_id: int) -> bool:
         with self.lock:

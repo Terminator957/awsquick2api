@@ -103,6 +103,17 @@
               <label>兜底模型名<input type="text" id="refusal-fallback-model" placeholder="留空透传，如 claude-sonnet-4-6"></label>
             </div>
           </form>
+          <article class="panel settings-panel" aria-labelledby="refusal-kb-title">
+            <div class="code-heading">
+              <div><h2 id="refusal-kb-title">拒答知识库（0ms 本地优先匹配）</h2><p class="secondary">语义裁判命中后先进入「候选」，重复命中第 2 次或手动点启用即转正为「生效」0ms 直拦。</p></div>
+              <form id="refusal-kb-form" style="display:flex;gap:8px;align-items:center;">
+                <input type="text" id="refusal-kb-input" placeholder="手动添加通用拒答短句（8~80字）" minlength="8" maxlength="80" style="min-width:260px;" required>
+                <button class="button primary compact" type="submit">添加并生效</button>
+              </form>
+            </div>
+            <div class="table-wrap"><table class="data-table"><thead><tr><th>拒答短句 / 来源摘要</th><th>状态</th><th>命中</th><th>操作</th></tr></thead><tbody id="refusal-kb-body"></tbody></table></div>
+            <div id="refusal-kb-empty" class="empty-state">暂无自学习拒答词条；当语义裁判判为拒答时会自动沉淀到这里。</div>
+          </article>
         </section>
 
         <section data-section="connect" hidden aria-label="API 接入"><div class="connect-grid"><article class="panel config-panel"><div class="panel-kicker">CONNECTION DETAILS</div><h2>接入配置</h2><label>Base URL</label><div class="copy-field"><code id="config-url"></code><button class="icon-button" id="copy-config-url" aria-label="复制 Base URL">⧉</button></div><div class="notice">主 API Key 已移至 <button class="text-button" data-goto="keys">API 密钥</button> 页面，与客户端 Key 统一管理。</div><label>模型名称</label><div class="copy-field model-names"><code>amazon-fast / amazon-balanced / amazon-smart<br>后缀：-low / -medium / -high</code></div><div class="notice">不带后缀关闭思考。Quick 的 fast 模式在官方客户端会关闭思考；其深度后缀按请求透传，是否生效由服务决定。工具与 JSON 输出使用提示词适配并缓冲验证，不是原生函数直传。</div></article><article class="panel code-panel"><div class="code-heading"><h2>发送第一条请求</h2><button class="text-button" id="copy-example">复制代码 ⧉</button></div><div class="form-columns code-options">
