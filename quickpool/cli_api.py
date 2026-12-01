@@ -474,11 +474,20 @@ async def message_stream(result, request, tools, input_tokens):
 
 async def _refusal_fallback_messages(body: dict, headers: dict, store, model: str, input_tokens: int,
                                      transport=None):
-    fb_url = os.getenv('QUICKPOOL_REFUSAL_FALLBACK_URL', '').strip().rstrip('/')
-    fb_key = os.getenv('QUICKPOOL_REFUSAL_FALLBACK_KEY', '').strip()
+    settings = store.get_settings() if store else {}
+    env_url = os.getenv('QUICKPOOL_REFUSAL_FALLBACK_URL', '').strip()
+    env_key = os.getenv('QUICKPOOL_REFUSAL_FALLBACK_KEY', '').strip()
+    env_model = os.getenv('QUICKPOOL_REFUSAL_FALLBACK_MODEL', '').strip()
+    if settings.get('refusal_fallback_enabled'):
+        fb_url = str(settings.get('refusal_fallback_url') or env_url).strip().rstrip('/')
+        fb_key = str(settings.get('refusal_fallback_key') or env_key).strip()
+        fb_model = str(settings.get('refusal_fallback_model') or env_model).strip()
+    elif env_url and env_key:
+        fb_url, fb_key, fb_model = env_url.rstrip('/'), env_key, env_model
+    else:
+        return None
     if not fb_url or not fb_key:
         return None
-    fb_model = os.getenv('QUICKPOOL_REFUSAL_FALLBACK_MODEL', '').strip()
     fwd_body = {**body, 'model': fb_model} if fb_model else body
     fwd_headers = {
         'x-api-key': fb_key,
@@ -487,6 +496,10 @@ async def _refusal_fallback_messages(body: dict, headers: dict, store, model: st
     }
     started = time.monotonic()
     fb_resp_headers = {**headers, 'X-QuickPool-Fallback': 'gpt'}
+    logging.getLogger(__name__).info(
+        'refusal_fallback_triggered target=%s model=%s stream=%s',
+        fb_url, fwd_body.get('model'), bool(body.get('stream')),
+    )
     if body.get('stream'):
         client = httpx.AsyncClient(transport=transport, timeout=httpx.Timeout(180.0, connect=15.0), trust_env=False)
         try:
@@ -574,7 +587,8 @@ def register_cli_routes(app, complete, api_access):
         if isinstance(result, JSONResponse):
             value = json.loads(result.body)
             err_msg = value.get('error', {}).get('message', '上游请求失败')
-            if protocol == 'messages' and result.status_code == 502 and '云端环境' in err_msg:
+            if (protocol == 'messages' and result.status_code == 502
+                    and ('云端环境' in err_msg or '未返回必需的工具调用' in err_msg)):
                 fb_resp = await _refusal_fallback_messages(body, headers, store, chat.model, input_tokens)
                 if fb_resp is not None:
                     return fb_resp

@@ -201,6 +201,8 @@ def test_settings_defaults_and_patch(store):
         "max_images": 50, "max_image_mb": 5, "max_messages": 2000, "max_tools": 256,
         "max_body_mb": 20, "stream_timeout_sec": 300, "log_retention": 10000,
         "smart_default_effort": "high", "client_restriction": "off",
+        "refusal_fallback_enabled": False, "refusal_fallback_url": "",
+        "refusal_fallback_key": "", "refusal_fallback_model": "",
     }
     assert store.get_settings() == defaults
     updated = store.patch_settings({

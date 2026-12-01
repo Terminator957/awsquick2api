@@ -35,6 +35,10 @@ _SETTINGS_DEFAULTS = {
     "log_retention": 10000,
     "smart_default_effort": "high",
     "client_restriction": "off",
+    "refusal_fallback_enabled": False,
+    "refusal_fallback_url": "",
+    "refusal_fallback_key": "",
+    "refusal_fallback_model": "",
 }
 
 

@@ -49,6 +49,10 @@ class SettingsPatch(BaseModel):
     log_retention: int | None = Field(default=None, ge=1000, le=100000)
     smart_default_effort: Literal['off', 'low', 'medium', 'high'] | None = None
     client_restriction: Literal['off', 'claude_only'] | None = None
+    refusal_fallback_enabled: bool | None = None
+    refusal_fallback_url: str | None = Field(default=None, max_length=256)
+    refusal_fallback_key: str | None = Field(default=None, max_length=256)
+    refusal_fallback_model: str | None = Field(default=None, max_length=128)
 
 
 def register_admin_routes(app, admin):

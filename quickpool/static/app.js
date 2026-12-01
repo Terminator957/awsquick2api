@@ -382,7 +382,7 @@ async function loadSessions() {
   $('#sessions-empty').hidden = !!sessions.length;
   $('#clear-sessions').disabled = !sessions.length;
 }
-function renderSettings({scheduling_strategy, session_cache_ttl, max_attempts, max_images = 50, max_image_mb = 5, max_messages = 2000, max_tools = 256, max_body_mb = 20, stream_timeout_sec = 300, log_retention = 10000, smart_default_effort = 'high', client_restriction = 'off'}) {
+function renderSettings({scheduling_strategy, session_cache_ttl, max_attempts, max_images = 50, max_image_mb = 5, max_messages = 2000, max_tools = 256, max_body_mb = 20, stream_timeout_sec = 300, log_retention = 10000, smart_default_effort = 'high', client_restriction = 'off', refusal_fallback_enabled = false, refusal_fallback_url = '', refusal_fallback_key = '', refusal_fallback_model = ''}) {
   $('#scheduling-strategy').value = scheduling_strategy;
   $('#session-cache-ttl').value = session_cache_ttl;
   $('#max-attempts').value = max_attempts;
@@ -395,6 +395,10 @@ function renderSettings({scheduling_strategy, session_cache_ttl, max_attempts, m
   $('#log-retention').value = log_retention;
   $('#smart-default-effort').value = smart_default_effort;
   $('#client-restriction').value = client_restriction;
+  $('#refusal-fallback-enabled').value = refusal_fallback_enabled ? 'true' : 'false';
+  $('#refusal-fallback-url').value = refusal_fallback_url || '';
+  $('#refusal-fallback-key').value = refusal_fallback_key || '';
+  $('#refusal-fallback-model').value = refusal_fallback_model || '';
   $('#settings-form button').disabled = false;
 }
 async function loadSettings() { renderSettings(await api('/api/settings')); }
@@ -886,7 +890,11 @@ $('#settings-form').addEventListener('submit', async event => {
     max_tools: Number($('#max-tools').value), max_body_mb: Number($('#max-body-mb').value),
     stream_timeout_sec: Number($('#stream-timeout-sec').value), log_retention: Number($('#log-retention').value),
     smart_default_effort: $('#smart-default-effort').value,
-    client_restriction: $('#client-restriction').value};
+    client_restriction: $('#client-restriction').value,
+    refusal_fallback_enabled: $('#refusal-fallback-enabled').value === 'true',
+    refusal_fallback_url: $('#refusal-fallback-url').value.trim(),
+    refusal_fallback_key: $('#refusal-fallback-key').value.trim(),
+    refusal_fallback_model: $('#refusal-fallback-model').value.trim()};
   button.disabled = true;
   try {
     renderSettings(await api('/api/settings', {method: 'PATCH', body: JSON.stringify(settings)}));
