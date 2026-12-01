@@ -139,3 +139,18 @@ def test_plain_text_reply_accepted_for_auto_tools_and_cloud_refusal_rejected():
         prepared.result('当前会话运行在云端，没有连接到任何设备，无法读取本地文件。')
 
 
+def test_quick_option_tags_converted_to_markdown_bullets():
+    prepared = Prepared(ChatRequest(messages=[{'role': 'user', 'content': 'status?'}], tools=TOOLS))
+    raw = (
+        '结论已整理。\n\n'
+        '<option description="确认服务是否在线">检查运行状态</option>\n'
+        '<option description="暂时不动">不用，到此为止</option>'
+    )
+    msg, finish = prepared.result(raw)
+    assert finish == 'stop'
+    assert '<option' not in msg['content']
+    assert '- **检查运行状态**：确认服务是否在线' in msg['content']
+    assert '- **不用，到此为止**：暂时不动' in msg['content']
+
+
+

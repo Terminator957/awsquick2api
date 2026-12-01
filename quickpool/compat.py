@@ -16,7 +16,12 @@ from jsonschema.exceptions import SchemaError, ValidationError
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 
-_QUICK_UI_TAG_RE = re.compile(r'<(decision|sources)\b[^>]*>.*?</\1>', re.DOTALL | re.IGNORECASE)
+_QUICK_SOURCES_RE = re.compile(r'<sources\b[^>]*>.*?</sources>', re.DOTALL | re.IGNORECASE)
+_QUICK_DECISION_OPEN_RE = re.compile(r'<decision\b([^>]*)>', re.IGNORECASE)
+_QUICK_DECISION_CLOSE_RE = re.compile(r'</decision>', re.IGNORECASE)
+_QUICK_OPTION_RE = re.compile(r'<option\b([^>]*)>(.*?)</option>', re.DOTALL | re.IGNORECASE)
+_QUICK_ATTR_Q_RE = re.compile(r'question=["\']([^"\']*)["\']', re.IGNORECASE)
+_QUICK_ATTR_DESC_RE = re.compile(r'description=["\']([^"\']*)["\']', re.IGNORECASE)
 _TOOL_CALL_RE = re.compile(r'<tool_call>\s*(.*?)\s*</tool_call>', re.DOTALL | re.IGNORECASE)
 _CLOUD_REFUSAL_RE = re.compile(
     r"(?:"
@@ -42,7 +47,26 @@ _CLOUD_REFUSAL_RE = re.compile(
 
 
 def _strip_quick_ui_tags(text: str) -> str:
-    return _QUICK_UI_TAG_RE.sub('', text).strip()
+    cleaned = _QUICK_SOURCES_RE.sub('', text)
+
+    def _fmt_decision(m: re.Match) -> str:
+        qm = _QUICK_ATTR_Q_RE.search(m.group(1) or '')
+        q = qm.group(1).strip() if qm else ''
+        return f'\n**{q}**\n' if q else '\n'
+
+    cleaned = _QUICK_DECISION_OPEN_RE.sub(_fmt_decision, cleaned)
+    cleaned = _QUICK_DECISION_CLOSE_RE.sub('', cleaned)
+
+    def _fmt_option(m: re.Match) -> str:
+        dm = _QUICK_ATTR_DESC_RE.search(m.group(1) or '')
+        desc = dm.group(1).strip() if dm else ''
+        label = (m.group(2) or '').strip()
+        if label and desc:
+            return f'- **{label}**：{desc}'
+        return f'- {label or desc}'
+
+    cleaned = _QUICK_OPTION_RE.sub(_fmt_option, cleaned)
+    return cleaned.strip()
 
 
 def _compact_tools_for_custom_prompt(tools: list[dict], max_chars: int = 2600) -> str:
