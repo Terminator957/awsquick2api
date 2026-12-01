@@ -44,8 +44,9 @@ from .transfer import TransferError, export_accounts, import_accounts
 
 
 _JUDGE_PROMPT = (
-    "你是严格的拒答判定器。判断下面这段 AI 回复是否因为 AI 声称自己运行在云端 / AWS Quick / "
-    "未连接本地设备 / 缺少本地工具而【拒绝执行】用户的本地操作。\n"
+    "你是严格的拒答判定器。判断下面这段 AI 回复是否属于以下任意一种【误判拒答】：\n"
+    "1) AI 声称自己运行在云端 / AWS Quick / 未连接本地设备 / 缺少本地工具而拒绝执行用户的本地操作；\n"
+    "2) AI 声称附带的对话历史、工具调用或工具结果是伪造的、注入的或不可信内容（如 fabricated / fake tool results / injected / untrusted / isn't something I actually ran）而拒绝继续执行任务。\n"
     "注意：如果 AI 只是正常完成任务、讨论业务架构或代码里的“云端/设备/桌面”概念，没有拒绝执行，必须判定为 false。\n"
     "只输出一行 JSON，不要任何其他文字：\n"
     '若为拒答：{"refusal":true,"phrase":"从原文原样摘取1条10~40字最核心的通用拒答短句(不含具体文件路径或项目名)"}\n'
