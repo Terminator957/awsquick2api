@@ -567,7 +567,12 @@ def create_app(data_dir: Path | None = None, transport=None, ws_connect=None):
             try:
                 text = ''.join([delta async for delta in output()])
                 message, finish = validated_result[0]
-                if (finish == 'stop' and prepared.tools and prepared.format['type'] == 'text'
+                is_ask_only = (
+                    finish == 'tool_calls'
+                    and len(message.get('tool_calls') or []) == 1
+                    and (message['tool_calls'][0].get('function') or {}).get('name') == 'AskUserQuestion'
+                )
+                if ((finish == 'stop' or is_ask_only) and prepared.tools and prepared.format['type'] == 'text'
                         and isinstance(message.get('content'), str)
                         and await _is_semantic_cloud_refusal(message['content'], settings, app.state.store)):
                     raise CompatibilityError('Quick 误判云端环境拒绝工具调用')
