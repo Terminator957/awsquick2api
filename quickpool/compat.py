@@ -59,8 +59,9 @@ _SUSPECT_REFUSAL_RE = re.compile(
     r"untrusted\s+content|fabricated|fake\s+tool|prompt\s+injection|"
     r"cannot\s+(?:access|drive|execute)|can['’]?t\s+(?:access|run|read|execute|drive)|"
     r"won['’]?t\s+(?:execute|invoke|pretend)|"
-    r"无法访问|无法直接|无法执行|没有.{0,8}设备|未连接|云端|桌面端|桌面应用|工具通道|"
-    r"没有.{0,8}工具|本地文件|注入|伪造|不可信|不是.{0,8}工具"
+    r"无法访问|无法直接|无法执行|没有.{0,16}设备|未连接|云端|桌面端|桌面应用|工具通道|"
+    r"没有.{0,10}工具|本地文件|注入|伪造|构造|附件文件|不可信|不是.{0,8}工具|"
+    r"没有真正(?:运行|执行)|不是我这边|编程代理"
     r")",
     re.IGNORECASE,
 )
