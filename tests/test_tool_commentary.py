@@ -159,4 +159,58 @@ def test_quick_option_tags_converted_to_markdown_bullets():
     assert '- **不用，到此为止**：暂时不动' in msg['content']
 
 
+def test_quick_option_tags_converted_to_ask_user_question_when_declared():
+    ask_tool = {
+        'type': 'function',
+        'function': {
+            'name': 'AskUserQuestion',
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'questions': {
+                        'type': 'array',
+                        'items': {
+                            'type': 'object',
+                            'properties': {
+                                'question': {'type': 'string'},
+                                'header': {'type': 'string'},
+                                'multiSelect': {'type': 'boolean'},
+                                'options': {
+                                    'type': 'array',
+                                    'items': {
+                                        'type': 'object',
+                                        'properties': {
+                                            'label': {'type': 'string'},
+                                            'description': {'type': 'string'},
+                                        },
+                                        'required': ['label', 'description'],
+                                    },
+                                },
+                            },
+                            'required': ['question', 'header', 'options', 'multiSelect'],
+                        },
+                    },
+                },
+                'required': ['questions'],
+            },
+        },
+    }
+    prepared = Prepared(ChatRequest(messages=[{'role': 'user', 'content': 'status?'}], tools=[*TOOLS, ask_tool]))
+    raw = (
+        '结论已整理。\n\n'
+        '<option description="确认服务是否在线">检查运行状态</option>\n'
+        '<option description="暂时不动">不用，到此为止</option>'
+    )
+    msg, finish = prepared.result(raw)
+    assert finish == 'tool_calls'
+    assert msg['content'] == '结论已整理。'
+    assert msg['tool_calls'][0]['function']['name'] == 'AskUserQuestion'
+    args = json.loads(msg['tool_calls'][0]['function']['arguments'])
+    assert args['questions'][0]['options'] == [
+        {'label': '检查运行状态', 'description': '确认服务是否在线'},
+        {'label': '不用，到此为止', 'description': '暂时不动'},
+    ]
+
+
+
 

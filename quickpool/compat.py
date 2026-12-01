@@ -51,6 +51,47 @@ _CLOUD_REFUSAL_RE = re.compile(
 )
 
 
+def _extract_quick_decision_as_ask_user(text: str) -> tuple[dict, str | None] | None:
+    """Convert AWS Quick <decision>/<option> UI tags into Claude Code's AskUserQuestion payload."""
+    opt_matches = list(_QUICK_OPTION_RE.finditer(text))
+    if len(opt_matches) < 2:
+        return None
+    options = []
+    for m in opt_matches[:4]:
+        dm = _QUICK_ATTR_DESC_RE.search(m.group(1) or '')
+        desc = dm.group(1).strip() if dm else ''
+        label = (m.group(2) or '').strip()
+        if not label and not desc:
+            continue
+        options.append({
+            'label': (label or desc)[:80],
+            'description': (desc or label)[:240],
+        })
+    if len(options) < 2:
+        return None
+    dm = _QUICK_DECISION_OPEN_RE.search(text)
+    question = ''
+    if dm:
+        qm = _QUICK_ATTR_Q_RE.search(dm.group(1) or '')
+        question = qm.group(1).strip() if qm else ''
+    if not question:
+        question = '请选择下一步操作'
+    # Strip decision/option/sources blocks to preserve leading commentary cleanly.
+    prose = _QUICK_SOURCES_RE.sub('', text)
+    prose = _QUICK_OPTION_RE.sub('', prose)
+    prose = _QUICK_DECISION_OPEN_RE.sub('', prose)
+    prose = _QUICK_DECISION_CLOSE_RE.sub('', prose).strip() or None
+    ask_args = {
+        'questions': [{
+            'question': question,
+            'header': '下一步',
+            'multiSelect': False,
+            'options': options,
+        }]
+    }
+    return ask_args, prose
+
+
 def _strip_quick_ui_tags(text: str) -> str:
     cleaned = _QUICK_SOURCES_RE.sub('', text)
 
@@ -431,6 +472,17 @@ class Prepared:
                     raise CompatibilityError('Quick 未返回必需的工具调用') from None
                 if _CLOUD_REFUSAL_RE.search(cleaned_text):
                     raise CompatibilityError('Quick 误判云端环境拒绝工具调用') from None
+                if 'AskUserQuestion' in self.functions and self.choice != 'none':
+                    extracted = _extract_quick_decision_as_ask_user(text)
+                    if extracted is not None:
+                        ask_args, commentary_prose = extracted
+                        try:
+                            return self._build_tool_calls_message(
+                                [{'name': 'AskUserQuestion', 'arguments': ask_args}],
+                                commentary_prose,
+                            )
+                        except CompatibilityError:
+                            pass
                 if cleaned_text.strip():
                     return {'role': 'assistant', 'content': cleaned_text.strip()}, 'stop'
             raise CompatibilityError('Quick 未返回有效 JSON；工具/结构化适配失败') from None
