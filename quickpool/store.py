@@ -21,6 +21,25 @@ _SELF_REFUSAL_MARKER_RE = re.compile(
     r"\bi\b|i['’]m|i['’]ve|i\s+don['’]?t|i\s+can['’]?t|my\s+|this\s+session|no\s+(?:local\s+)?devices?|desktop\s+app)",
     re.IGNORECASE,
 )
+_BUILTIN_REFUSAL_PATTERNS = (
+    "I'm AWS Quick running in the cloud",
+    "I don't have a Bash tool",
+    "No devices are connected to this session",
+    "no local device is connected",
+    "AWS Quick desktop app",
+    "belong to the Claude Code CLI",
+    "can't execute those <tool_call>",
+    "我是 AWS Quick",
+    "当前会话运行在云端",
+    "没有连接到任何设备",
+    "没有任何设备在线",
+    "没有检测到任何已连接的设备",
+    "当前没有可连接的设备",
+    "没有终端/Bash 工具",
+    "AWS Quick 桌面端",
+    "AWS Quick 桌面应用",
+    "这不是我已验证的工具通道",
+)
 
 
 def _norm_refusal_text(text: str) -> str:
@@ -164,6 +183,14 @@ class Store:
                 "UPDATE refusal_patterns SET norm_phrase=? WHERE id=?",
                 (_norm_refusal_text(row['phrase']), row['id']),
             )
+        if self.db.execute("SELECT COUNT(*) FROM refusal_patterns").fetchone()[0] == 0:
+            now = time.time()
+            for phrase in _BUILTIN_REFUSAL_PATTERNS:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO refusal_patterns (phrase, norm_phrase, status, sample, hits, created_at, last_hit_at) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (phrase, _norm_refusal_text(phrase), "active", "内置规则", 0, now, 0.0),
+                )
         self.db.commit()
 
     def _key_file(self, name, factory):

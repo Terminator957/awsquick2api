@@ -61,7 +61,8 @@ function changePage(page) {
     connect: ['API 接入', '一个入口，连接你的工具。', '使用 OpenAI 兼容接口接入客户端，或在这里直接测试。'],
     logs: ['请求日志', '每次转发，都有记录。', '查看真实调用结果、响应耗时与账号状态。'],
     keys: ['API 密钥', '所有密钥，一处管理。', '主 API Key 与客户端密钥统一管理，按账号分组和用量分配权限。'],
-    users: ['用户管理', '按用户，定义访问边界。', '管理 Key 归属、模型与每日用量策略。']};
+    users: ['用户管理', '按用户，定义访问边界。', '管理 Key 归属、模型与每日用量策略。'],
+    'refusal-kb': ['拒答知识库', '越用越快，越用越准。', '0ms 本地优先拦截云端拒答并触发 GPT 兜底；语义裁判新发现的拒答短句会自动沉淀至此。']};
   if (!labels[page]) return;
   state.page = page;
   $$('[data-section]').forEach(el => { el.hidden = el.dataset.section !== page; });
@@ -69,6 +70,7 @@ function changePage(page) {
   text('#breadcrumb', labels[page][0]); text('#page-title', labels[page][1]); text('#page-description', labels[page][2]);
   if (page === 'overview') refresh();
   if (page === 'accounts') loadSettings().catch(error => toast(error.message));
+  if (page === 'refusal-kb') loadRefusalPatterns().catch(error => toast(error.message));
   if (['keys', 'connect', 'logs'].includes(page)) loadKeys().catch(error => toast(error.message));
   if (['users', 'keys'].includes(page)) loadUsers().catch(error => toast(error.message));
   if (page === 'logs') loadLogs().catch(error => toast(error.message));
@@ -463,6 +465,9 @@ function renderRefusalPatterns(patterns = []) {
     return tr;
   }));
   if (empty) empty.hidden = !!patterns.length;
+  const activeCount = patterns.filter(p => p.status === 'active').length;
+  const badge = $('#nav-kb-count');
+  if (badge) badge.textContent = String(activeCount);
 }
 
 async function loadRefusalPatterns() {

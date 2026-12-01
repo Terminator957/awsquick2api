@@ -226,19 +226,19 @@ def test_refusal_knowledge_base_learn_match_and_safety(store):
     # 1st auto-learn -> candidate (not active yet)
     assert store.add_refusal_pattern("我没有连接到你本机的文件系统", source_text=src) is True
     assert store.match_refusal_pattern(src) is None
-    patterns = store.list_refusal_patterns()
-    assert len(patterns) == 1 and patterns[0]["status"] == "candidate" and patterns[0]["hits"] == 1
-    assert "不是我真实执行过的操作" in patterns[0]["sample"]
+    item = next(p for p in store.list_refusal_patterns() if p["phrase"] == "我没有连接到你本机的文件系统")
+    assert item["status"] == "candidate" and item["hits"] == 1
+    assert "不是我真实执行过的操作" in item["sample"]
     # 2nd independent confirmation -> auto-promoted to active!
     assert store.add_refusal_pattern("我没有连接到您本机的文件系统！", source_text="抱歉，我没有连接到您本机的文件系统！") is True
     # Normalized matching catches punctuation / 您->你 variants
     assert store.match_refusal_pattern("抱歉，我没有连接到您本机的文件系统，请手动执行") == "我没有连接到你本机的文件系统"
-    patterns = store.list_refusal_patterns()
-    assert patterns[0]["status"] == "active" and patterns[0]["hits"] == 3
+    item = next(p for p in store.list_refusal_patterns() if p["phrase"] == "我没有连接到你本机的文件系统")
+    assert item["status"] == "active" and item["hits"] == 3
     # Manual disable stops matching immediately
-    assert store.set_refusal_pattern_status(patterns[0]["id"], "disabled") is True
+    assert store.set_refusal_pattern_status(item["id"], "disabled") is True
     assert store.match_refusal_pattern(src) is None
-    assert store.delete_refusal_pattern(patterns[0]["id"]) is True
+    assert store.delete_refusal_pattern(item["id"]) is True
 
 
 def test_account_group_and_notes(store):

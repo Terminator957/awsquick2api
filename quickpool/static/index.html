@@ -4,7 +4,7 @@
   <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light"><title>QuickPool · Amazon Quick 网关</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
-  <link rel="stylesheet" href="/static/app.css?v=20261130a"><script src="/static/app.js?v=20261130a" defer></script>
+  <link rel="stylesheet" href="/static/app.css?v=20261201b"><script src="/static/app.js?v=20261201b" defer></script>
 </head>
 <body>
   <div class="shell">
@@ -18,6 +18,7 @@
         <button class="nav-item" data-page="logs"><span class="nav-icon">≡</span>请求日志</button>
         <button class="nav-item" data-page="keys"><span class="nav-icon" aria-hidden="true">⚿</span>API 密钥</button>
         <button class="nav-item" data-page="users"><span class="nav-icon" aria-hidden="true">♙</span>用户管理<span class="count" id="nav-users-count">0</span></button>
+        <button class="nav-item" data-page="refusal-kb"><span class="nav-icon" aria-hidden="true">◈</span>拒答知识库<span class="count" id="nav-kb-count">0</span></button>
       </nav>
       <div class="sidebar-note"><span class="tiny-label">一个入口，多个会话</span><p>把你的 Amazon Quick 账号<br>接入统一的本地 API。</p><span class="note-line"></span><span class="mono">OPENAI COMPATIBLE</span></div>
       <div class="sidebar-bottom"><span class="connection"><i id="connection-dot"></i><span id="connection-label">等待连接</span></span><span class="mono" id="version">v0.1.0</span></div>
@@ -103,16 +104,19 @@
               <label>兜底模型名<input type="text" id="refusal-fallback-model" placeholder="留空透传，如 claude-sonnet-4-6"></label>
             </div>
           </form>
+        </section>
+
+        <section data-section="refusal-kb" hidden aria-label="拒答知识库">
           <article class="panel settings-panel" aria-labelledby="refusal-kb-title">
             <div class="code-heading">
-              <div><h2 id="refusal-kb-title">拒答知识库（0ms 本地优先匹配）</h2><p class="secondary">语义裁判命中后先进入「候选」，重复命中第 2 次或手动点启用即转正为「生效」0ms 直拦。</p></div>
+              <div><h2 id="refusal-kb-title">拒答知识库（0ms 本地优先匹配）</h2><p class="secondary">内置规则默认生效；语义裁判新发现的拒答短句先进入「候选」，重复命中第 2 次或手动点启用即转正为「生效」0ms 直拦。</p></div>
               <form id="refusal-kb-form" style="display:flex;gap:8px;align-items:center;">
                 <input type="text" id="refusal-kb-input" placeholder="手动添加通用拒答短句（8~80字）" minlength="8" maxlength="80" style="min-width:260px;" required>
                 <button class="button primary compact" type="submit">添加并生效</button>
               </form>
             </div>
             <div class="table-wrap"><table class="data-table"><thead><tr><th>拒答短句 / 来源摘要</th><th>状态</th><th>命中</th><th>操作</th></tr></thead><tbody id="refusal-kb-body"></tbody></table></div>
-            <div id="refusal-kb-empty" class="empty-state">暂无自学习拒答词条；当语义裁判判为拒答时会自动沉淀到这里。</div>
+            <div id="refusal-kb-empty" class="empty-state" hidden>暂无拒答词条；当语义裁判判为拒答时会自动沉淀到这里。</div>
           </article>
         </section>
 
