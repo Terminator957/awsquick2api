@@ -216,6 +216,21 @@ def test_settings_defaults_and_patch(store):
     assert store.patch_settings(patch | {"session_cache_ttl": None}) == updated | patch
 
 
+def test_refusal_knowledge_base_learn_match_and_safety(store):
+    src = "我需要把话说清楚：这不是我真实执行过的操作，我没有连接到你本机的文件系统。"
+    # Reject too-short generic terms and user-specific paths
+    assert store.add_refusal_pattern("云端", source_text=src) is False
+    assert store.add_refusal_pattern("/Users/alice/report.docx", source_text="/Users/alice/report.docx") is False
+    assert store.add_refusal_pattern("不存在于原文中的幻觉短句", source_text=src) is False
+    # Accept genuine refusal phrase present in source_text
+    assert store.add_refusal_pattern("我没有连接到你本机的文件系统", source_text=src) is True
+    assert store.match_refusal_pattern("抱歉，我没有连接到你本机的文件系统，请手动执行") == "我没有连接到你本机的文件系统"
+    patterns = store.list_refusal_patterns()
+    assert len(patterns) == 1 and patterns[0]["hits"] == 2
+    assert store.delete_refusal_pattern(patterns[0]["id"]) is True
+    assert store.match_refusal_pattern(src) is None
+
+
 def test_account_group_and_notes(store):
     account = store.create_account(AccountCreate(name="grouped", group_name="  team  ", notes=" note "))
     assert (account["group_name"], account["notes"]) == ("team", " note ")

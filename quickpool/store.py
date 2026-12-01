@@ -99,6 +99,13 @@ class Store:
                 created_at REAL NOT NULL
             );
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS refusal_patterns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                phrase TEXT UNIQUE NOT NULL,
+                hits INTEGER NOT NULL DEFAULT 1,
+                created_at REAL NOT NULL,
+                last_hit_at REAL NOT NULL
+            );
         """)
         self.db.commit()
         columns = {row[1] for row in self.db.execute('PRAGMA table_info(accounts)')}
@@ -576,6 +583,75 @@ class Store:
                 "COALESCE(SUM(session_hit=1),0) session_hits "
                 "FROM requests WHERE created_at>=?", (time.time() - 86400,)).fetchone()
         return dict(row)
+
+    def _load_refusal_cache(self) -> list[str]:
+        cache = getattr(self, "_refusal_cache", None)
+        if cache is None:
+            with self.lock:
+                rows = self.db.execute(
+                    "SELECT phrase FROM refusal_patterns ORDER BY hits DESC, id DESC LIMIT 500"
+                ).fetchall()
+            cache = [r["phrase"] for r in rows]
+            self._refusal_cache = cache
+        return cache
+
+    def list_refusal_patterns(self) -> list[dict]:
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, phrase, hits, created_at, last_hit_at FROM refusal_patterns ORDER BY hits DESC, id DESC LIMIT 500"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_refusal_pattern(self, phrase: str, *, source_text: str | None = None) -> bool:
+        cleaned = " ".join(str(phrase or "").split()).strip(" \t\r\n\"'“”`")
+        if not (8 <= len(cleaned) <= 80):
+            return False
+        low = cleaned.lower()
+        # Never store user-specific paths or filenames as generic refusal patterns.
+        if any(bad in low for bad in ("/users/", "/home/", "/tmp/", "/opt/", "c:\\", ".py", ".go", ".js", ".ts", ".docx", ".pdf", ".json")):
+            return False
+        if source_text is not None and low not in source_text.lower():
+            return False
+        now = time.time()
+        with self.lock:
+            existing = self.db.execute(
+                "SELECT id FROM refusal_patterns WHERE lower(phrase)=?", (low,)
+            ).fetchone()
+            if existing:
+                self.db.execute(
+                    "UPDATE refusal_patterns SET hits=hits+1, last_hit_at=? WHERE id=?",
+                    (now, existing["id"]),
+                )
+            else:
+                self.db.execute(
+                    "INSERT INTO refusal_patterns (phrase, hits, created_at, last_hit_at) VALUES (?,?,?,?)",
+                    (cleaned, 1, now, now),
+                )
+            self.db.commit()
+            self._refusal_cache = None
+        return True
+
+    def match_refusal_pattern(self, text: str) -> str | None:
+        if not text:
+            return None
+        low = text.lower()
+        for phrase in self._load_refusal_cache():
+            if phrase.lower() in low:
+                with self.lock:
+                    self.db.execute(
+                        "UPDATE refusal_patterns SET hits=hits+1, last_hit_at=? WHERE phrase=?",
+                        (time.time(), phrase),
+                    )
+                    self.db.commit()
+                return phrase
+        return None
+
+    def delete_refusal_pattern(self, pattern_id: int) -> bool:
+        with self.lock:
+            cur = self.db.execute("DELETE FROM refusal_patterns WHERE id=?", (pattern_id,))
+            self.db.commit()
+            self._refusal_cache = None
+        return cur.rowcount > 0
 
     def close(self):
         self.db.close()

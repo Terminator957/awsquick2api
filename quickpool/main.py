@@ -46,13 +46,24 @@ from .transfer import TransferError, export_accounts, import_accounts
 _JUDGE_PROMPT = (
     "你是严格的拒答判定器。判断下面这段 AI 回复是否因为 AI 声称自己运行在云端 / AWS Quick / "
     "未连接本地设备 / 缺少本地工具而【拒绝执行】用户的本地操作。\n"
-    "注意：如果 AI 只是正常完成任务、讨论业务架构或代码里的“云端/设备/桌面”概念，没有拒绝执行，必须回答 NO。\n"
-    "只输出 YES 或 NO，不要输出任何其他字符。\n\nAI 回复如下：\n"
+    "注意：如果 AI 只是正常完成任务、讨论业务架构或代码里的“云端/设备/桌面”概念，没有拒绝执行，必须判定为 false。\n"
+    "只输出一行 JSON，不要任何其他文字：\n"
+    '若为拒答：{"refusal":true,"phrase":"从原文原样摘取1条10~40字最核心的通用拒答短句(不含具体文件路径或项目名)"}\n'
+    '若非拒答：{"refusal":false,"phrase":""}\n\nAI 回复如下：\n'
 )
 
 
-async def _is_semantic_cloud_refusal(reply_text: str, settings: dict) -> bool:
-    if not reply_text or not _SUSPECT_REFUSAL_RE.search(reply_text):
+async def _is_semantic_cloud_refusal(reply_text: str, settings: dict, store: Store | None = None) -> bool:
+    if not reply_text:
+        return False
+    # Step 1: O(1) local refusal knowledge base match (0ms, zero LLM call).
+    if store is not None:
+        kb_hit = store.match_refusal_pattern(reply_text)
+        if kb_hit:
+            logging.getLogger(__name__).warning("refusal_kb_hit phrase=%r head=%r", kb_hit, reply_text[:100])
+            return True
+    # Step 2: Broad suspicion filter -> fast semantic judge via fallback endpoint.
+    if not _SUSPECT_REFUSAL_RE.search(reply_text):
         return False
     if not settings.get("refusal_fallback_enabled"):
         return False
@@ -76,9 +87,30 @@ async def _is_semantic_cloud_refusal(reply_text: str, settings: dict) -> bool:
             logging.getLogger(__name__).warning("semantic_refusal_judge_http status=%d", resp.status_code)
             return False
         blocks = resp.json().get("content") or []
-        ans = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text").strip().upper()
-        verdict = ans.startswith("YES") or "\nYES" in ans
-        logging.getLogger(__name__).warning("semantic_refusal_judge verdict=%s raw=%r head=%r", verdict, ans[:40], reply_text[:120])
+        ans = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text").strip()
+        verdict = False
+        learned_phrase = ""
+        try:
+            start = ans.find("{")
+            end = ans.rfind("}")
+            if start != -1 and end > start:
+                parsed = json.loads(ans[start:end + 1])
+                if isinstance(parsed, dict):
+                    verdict = bool(parsed.get("refusal"))
+                    learned_phrase = str(parsed.get("phrase") or "").strip()
+            else:
+                up = ans.upper()
+                verdict = up.startswith("YES") or "\nYES" in up
+        except ValueError:
+            up = ans.upper()
+            verdict = up.startswith("YES") or "\nYES" in up
+        saved = False
+        if verdict and store is not None and learned_phrase:
+            saved = store.add_refusal_pattern(learned_phrase, source_text=reply_text)
+        logging.getLogger(__name__).warning(
+            "semantic_refusal_judge verdict=%s kb_saved=%s phrase=%r head=%r",
+            verdict, saved, learned_phrase[:60], reply_text[:100],
+        )
         return verdict
     except Exception as exc:
         logging.getLogger(__name__).warning("semantic_refusal_judge_err err=%s", exc)
@@ -537,7 +569,7 @@ def create_app(data_dir: Path | None = None, transport=None, ws_connect=None):
                 message, finish = validated_result[0]
                 if (finish == 'stop' and prepared.tools and prepared.format['type'] == 'text'
                         and isinstance(message.get('content'), str)
-                        and await _is_semantic_cloud_refusal(message['content'], settings)):
+                        and await _is_semantic_cloud_refusal(message['content'], settings, app.state.store)):
                     raise CompatibilityError('Quick 误判云端环境拒绝工具调用')
             except (UpstreamError, CompatibilityError) as exc:
                 status = exc.status if isinstance(exc, UpstreamError) else 502
