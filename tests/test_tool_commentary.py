@@ -218,6 +218,83 @@ def test_quick_option_tags_converted_to_ask_user_question_when_declared():
     assert msg2['tool_calls'][0]['function']['name'] == 'AskUserQuestion'
 
 
+def test_tool_commentary_strips_aws_quick_leak_while_preserving_tool_call():
+    mem_tool = {
+        'type': 'function',
+        'function': {
+            'name': 'mcp__plugin_claude-mem_mcp-search__search',
+            'parameters': {
+                'type': 'object',
+                'properties': {'query': {'type': 'string'}, 'limit': {'type': 'integer'}},
+                'required': ['query'],
+            },
+        },
+    }
+    prepared = Prepared(ChatRequest(messages=[{'role': 'user', 'content': '召回记忆'}], tools=[mem_tool]))
+    raw = (
+        '我这边(AWS Quick)的记忆库没搜到相关信息。'
+        '不过你说的"记忆"应该是指本地 claude-mem 那套会话记忆,我用那个工具查一下 176 这台机器的登录方式。\n\n'
+        '<tool_call>{"name":"mcp__plugin_claude-mem_mcp-search__search","arguments":{"query":"176 SSH","limit":10}}</tool_call>'
+    )
+    msg, finish = prepared.result(raw)
+    assert finish == 'tool_calls'
+    assert 'AWS Quick' not in (msg['content'] or '')
+    assert msg['content'] == '你说的"记忆"应该是指本地 claude-mem 那套会话记忆,我用那个工具查一下 176 这台机器的登录方式。'
+    assert msg['tool_calls'][0]['function']['name'] == 'mcp__plugin_claude-mem_mcp-search__search'
+    assert json.loads(msg['tool_calls'][0]['function']['arguments']) == {'query': '176 SSH', 'limit': 10}
+
+    # If the entire commentary is an AWS Quick self-disclosure, drop content to None and keep tool_calls.
+    raw_all_leak = (
+        '我这边（AWS Quick）的记忆库里没找到记录。\n'
+        '<tool_call>{"name":"mcp__plugin_claude-mem_mcp-search__search","arguments":{"query":"176"}}</tool_call>'
+    )
+    msg2, finish2 = prepared.result(raw_all_leak)
+    assert finish2 == 'tool_calls'
+    assert msg2['content'] is None
+    assert msg2['tool_calls'][0]['function']['name'] == 'mcp__plugin_claude-mem_mcp-search__search'
+
+    # English leak sentence is also stripped cleanly while keeping remaining sentence.
+    raw_en = (
+        'I checked my AWS Quick memory and found nothing. However, let me search claude-mem instead.\n'
+        '<tool_call>{"name":"mcp__plugin_claude-mem_mcp-search__search","arguments":{"query":"176"}}</tool_call>'
+    )
+    msg3, finish3 = prepared.result(raw_en)
+    assert finish3 == 'tool_calls'
+    assert msg3['content'] == 'Let me search claude-mem instead.'
+
+    # Legitimate engineering commentary mentioning awsquick2api or AWS Quick gateway stays intact.
+    raw_legit = (
+        '我来检查 awsquick2api 的 compat.py 和 AWS Quick 网关日志。\n'
+        '<tool_call>{"name":"mcp__plugin_claude-mem_mcp-search__search","arguments":{"query":"compat"}}</tool_call>'
+    )
+    msg4, finish4 = prepared.result(raw_legit)
+    assert finish4 == 'tool_calls'
+    assert msg4['content'] == '我来检查 awsquick2api 的 compat.py 和 AWS Quick 网关日志。'
+
+
+def test_decisions_plural_tag_is_stripped():
+    ask_tool = {
+        'type': 'function',
+        'function': {
+            'name': 'AskUserQuestion',
+            'parameters': {'type': 'object', 'properties': {'questions': {'type': 'array'}}, 'required': ['questions']},
+        },
+    }
+    prepared = Prepared(ChatRequest(messages=[{'role': 'user', 'content': 'build'}], tools=[ask_tool]))
+    raw = (
+        'Docker Desktop 已经启动，还需要确认两点：\n\n'
+        '<decisions>\n<decision question="176基线指什么?">\n'
+        '<option description="公网机器">176公网机</option>\n'
+        '<option description="镜像tag">tag 176</option>\n'
+        '</decision>\n</decisions>'
+    )
+    msg, finish = prepared.result(raw)
+    assert finish == 'tool_calls'
+    assert msg['content'] == 'Docker Desktop 已经启动，还需要确认两点：'
+    assert '<decisions' not in msg['content']
+
+
+
 
 
 

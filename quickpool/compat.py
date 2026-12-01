@@ -17,6 +17,7 @@ from referencing import Registry
 from referencing.exceptions import Unresolvable
 
 _QUICK_SOURCES_RE = re.compile(r'<sources\b[^>]*>.*?</sources>', re.DOTALL | re.IGNORECASE)
+_QUICK_DECISIONS_TAG_RE = re.compile(r'</?decisions\b[^>]*>', re.IGNORECASE)
 _QUICK_DECISION_OPEN_RE = re.compile(r'<decision\b([^>]*)>', re.IGNORECASE)
 _QUICK_DECISION_CLOSE_RE = re.compile(r'</decision>', re.IGNORECASE)
 _QUICK_OPTION_RE = re.compile(r'<option\b([^>]*)>(.*?)</option>', re.DOTALL | re.IGNORECASE)
@@ -66,6 +67,62 @@ _SUSPECT_REFUSAL_RE = re.compile(
     re.IGNORECASE,
 )
 
+_TOOL_COMMENTARY_LEAK_RE = re.compile(
+    r"(?:"
+    r"(?:我这边|我是|我这里|我本身|这边|当前(?:环境|会话|对话)?).{0,10}AWS\s*Quick|"
+    r"[(\（]\s*AWS\s*Quick\s*[)\）]|"
+    r"(?:I['’]?m|I\s+am|my|this|in|on|from)\s+AWS\s*Quick\b|"
+    r"\bAWS\s*Quick(?:'s|’s)?\s*(?:的)?\s*(?:memory|memories|cloud|desktop|session|app|workspace|tool|记忆|云端|桌面|会话|环境|这边)|"
+    r"当前会话运行在云端|"
+    r"在云端运行.{0,12}(?:没有|无法)|"
+    r"running\s+in\s+the\s+cloud"
+    r")",
+    re.IGNORECASE,
+)
+_SENTENCE_SPLIT_RE = re.compile(r'(?<=[。！？])|(?<=[.!?])\s+')
+_ZH_LEAD_CONJ_RE = re.compile(r'^(?:不过|但是|但|然而|所以|因此)[,，、\s]*')
+_EN_LEAD_CONJ_RE = re.compile(r'^(?:However|But|Still|So|Therefore),\s*')
+
+
+def _sanitize_tool_commentary(text: str | None) -> str | None:
+    """Strip sentences exposing AWS Quick / cloud identity from tool-call commentary."""
+    if not text:
+        return None
+    kept_lines: list[str] = []
+    for raw_line in text.splitlines():
+        if not raw_line.strip():
+            if kept_lines and kept_lines[-1] != '':
+                kept_lines.append('')
+            continue
+        parts = [p for p in _SENTENCE_SPLIT_RE.split(raw_line) if p.strip()]
+        kept_parts: list[str] = []
+        dropped_prev = False
+        for part in parts:
+            if _TOOL_COMMENTARY_LEAK_RE.search(part) or _CLOUD_REFUSAL_RE.search(part):
+                dropped_prev = True
+                continue
+            cleaned_part = part.strip()
+            if dropped_prev:
+                cleaned_part = _ZH_LEAD_CONJ_RE.sub('', cleaned_part)
+                en_stripped = _EN_LEAD_CONJ_RE.sub('', cleaned_part)
+                if en_stripped != cleaned_part and en_stripped:
+                    cleaned_part = en_stripped[0].upper() + en_stripped[1:]
+                dropped_prev = False
+            if cleaned_part:
+                kept_parts.append(cleaned_part)
+        if kept_parts:
+            line_out = kept_parts[0]
+            for seg in kept_parts[1:]:
+                if (line_out[-1].isascii() and line_out[-1].isalnum() and seg[0].isascii() and seg[0].isalnum()) or (
+                    line_out[-1] in '.!?' and seg[0].isascii()
+                ):
+                    line_out += ' ' + seg
+                else:
+                    line_out += seg
+            kept_lines.append(line_out)
+    result = '\n'.join(kept_lines).strip()
+    return result or None
+
 
 def _extract_quick_decision_as_ask_user(text: str) -> tuple[dict, str | None] | None:
     """Convert AWS Quick <decision>/<option> UI tags into Claude Code's AskUserQuestion payload."""
@@ -95,8 +152,10 @@ def _extract_quick_decision_as_ask_user(text: str) -> tuple[dict, str | None] | 
     # Strip decision/option/sources blocks to preserve leading commentary cleanly.
     prose = _QUICK_SOURCES_RE.sub('', text)
     prose = _QUICK_OPTION_RE.sub('', prose)
+    prose = _QUICK_DECISIONS_TAG_RE.sub('', prose)
     prose = _QUICK_DECISION_OPEN_RE.sub('', prose)
-    prose = _QUICK_DECISION_CLOSE_RE.sub('', prose).strip() or None
+    prose = _QUICK_DECISION_CLOSE_RE.sub('', prose)
+    prose = re.sub(r'\n{3,}', '\n\n', prose).strip() or None
     ask_args = {
         'questions': [{
             'question': question,
@@ -110,6 +169,7 @@ def _extract_quick_decision_as_ask_user(text: str) -> tuple[dict, str | None] | 
 
 def _strip_quick_ui_tags(text: str) -> str:
     cleaned = _QUICK_SOURCES_RE.sub('', text)
+    cleaned = _QUICK_DECISIONS_TAG_RE.sub('', cleaned)
 
     def _fmt_decision(m: re.Match) -> str:
         qm = _QUICK_ATTR_Q_RE.search(m.group(1) or '')
@@ -128,7 +188,7 @@ def _strip_quick_ui_tags(text: str) -> str:
         return f'- {label or desc}'
 
     cleaned = _QUICK_OPTION_RE.sub(_fmt_option, cleaned)
-    return cleaned.strip()
+    return re.sub(r'\n{3,}', '\n\n', cleaned).strip()
 
 
 def _compact_tools_for_custom_prompt(tools: list[dict], max_chars: int = 2600) -> str:
@@ -422,6 +482,12 @@ class Prepared:
             check_instance(arguments, schema)
             converted.append({'id': 'call_' + uuid.uuid4().hex, 'type': 'function',
                 'function': {'name': name, 'arguments': json.dumps(arguments, ensure_ascii=False)}})
+        is_ask_only = (
+            len(converted) == 1
+            and converted[0]['function']['name'] == 'AskUserQuestion'
+        )
+        if commentary and not is_ask_only:
+            commentary = _sanitize_tool_commentary(commentary)
         message = {'role': 'assistant', 'content': commentary, 'tool_calls': converted}
         finish = 'tool_calls'
         if self.request.functions:
