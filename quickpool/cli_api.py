@@ -5,6 +5,7 @@ Anthropic requires numeric usage: these endpoints explicitly label local estimat
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -589,6 +590,9 @@ async def _refusal_fallback_messages(body: dict, headers: dict, store, model: st
     return JSONResponse(data, status_code=200, headers=fb_resp_headers)
 
 
+SSE_PING_INTERVAL_SEC = max(0.0, float(os.getenv('QUICKPOOL_SSE_PING_SEC', '15')))
+
+
 def register_cli_routes(app, complete, api_access):
     async def handle(request, protocol, count=False):
         try:
@@ -619,7 +623,54 @@ def register_cli_routes(app, complete, api_access):
         input_tokens = estimate_tokens(body)
         if count:
             return JSONResponse({'input_tokens': input_tokens}, headers=headers)
-        result = await complete(chat)
+        if protocol == 'messages' and chat.stream and SSE_PING_INTERVAL_SEC > 0:
+            task = asyncio.create_task(complete(chat))
+            done, _ = await asyncio.wait({task}, timeout=SSE_PING_INTERVAL_SEC)
+            if not done:
+                async def keepalive_messages_stream():
+                    try:
+                        yield sse('ping', {'type': 'ping'})
+                        while not task.done():
+                            done_now, _ = await asyncio.wait({task}, timeout=SSE_PING_INTERVAL_SEC)
+                            if not done_now:
+                                yield sse('ping', {'type': 'ping'})
+                        res = task.result()
+                        if isinstance(res, JSONResponse):
+                            val = json.loads(res.body)
+                            err_msg = val.get('error', {}).get('message', '上游请求失败')
+                            if (res.status_code == 502
+                                    and any(m in err_msg for m in _FALLBACK_ERROR_MARKERS)):
+                                fb_resp = await _refusal_fallback_messages(body, headers, store, chat.model, input_tokens)
+                                if isinstance(fb_resp, StreamingResponse):
+                                    async for chunk in fb_resp.body_iterator:
+                                        yield chunk
+                                    return
+                            err_type = 'overloaded_error' if res.status_code == 503 else 'api_error'
+                            yield sse('error', {'type': 'error', 'error': {'type': err_type, 'message': err_msg}})
+                            return
+                        if isinstance(res, StreamingResponse):
+                            async for chunk in message_stream(res, chat, tools, input_tokens):
+                                yield chunk
+                            return
+                        msg_obj = message_object(chat.model, res['choices'][0]['message'], tools, input_tokens)
+                        yield sse('message_start', {'type': 'message_start', 'message': {**msg_obj, 'content': []}})
+                        for idx, blk in enumerate(msg_obj['content']):
+                            yield sse('content_block_start', {'type': 'content_block_start', 'index': idx, 'content_block': blk})
+                            yield sse('content_block_stop', {'type': 'content_block_stop', 'index': idx})
+                        yield sse('message_delta', {'type': 'message_delta', 'delta': {'stop_reason': msg_obj['stop_reason'], 'stop_sequence': None}, 'usage': {'output_tokens': msg_obj['usage']['output_tokens']}})
+                        yield sse('message_stop', {'type': 'message_stop'})
+                    finally:
+                        if not task.done():
+                            task.cancel()
+                            try:
+                                await task
+                            except BaseException:
+                                pass
+
+                return StreamingResponse(keepalive_messages_stream(), media_type='text/event-stream', headers=headers)
+            result = task.result()
+        else:
+            result = await complete(chat)
         if isinstance(result, JSONResponse):
             value = json.loads(result.body)
             err_msg = value.get('error', {}).get('message', '上游请求失败')

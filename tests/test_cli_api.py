@@ -382,3 +382,37 @@ def test_messages_cloud_refusal_triggers_single_turn_fallback(gateway, monkeypat
     assert captured['url'] == 'https://fallback.example/v1/messages'
     assert captured['key'] == 'sk-fb-test'
 
+
+def test_messages_stream_emits_ping_keepalive_while_waiting(gateway, monkeypatch):
+    import asyncio
+    from quickpool import cli_api
+
+    client, app, _admin, key, _backend = gateway
+    add(gateway, state='ready', behavior={'reply': 'Keepalive ok'})
+    monkeypatch.setattr(cli_api, 'SSE_PING_INTERVAL_SEC', 0.05)
+
+    orig_stream = app.state.upstream.stream
+
+    async def slow_stream(*args, **kwargs):
+        await asyncio.sleep(0.14)
+        async for chunk in orig_stream(*args, **kwargs):
+            yield chunk
+
+    monkeypatch.setattr(app.state.upstream, 'stream', slow_stream)
+
+    resp = client.post('/v1/messages', headers=key, json={
+        'model': 'claude-opus-5-5', 'max_tokens': 128, 'stream': True,
+        'messages': [{'role': 'user', 'content': 'ping test'}],
+    })
+    assert resp.status_code == 200
+    assert 'event: ping' in resp.text
+    assert '"type": "ping"' in resp.text
+    assert 'event: message_stop' in resp.text
+    text_out = ''.join(
+        json.loads(line[5:].strip()).get('delta', {}).get('text', '')
+        for line in resp.text.splitlines()
+        if line.startswith('data:') and '"text_delta"' in line
+    )
+    assert text_out == 'Keepalive ok'
+
+
