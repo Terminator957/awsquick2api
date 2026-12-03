@@ -297,7 +297,9 @@ class Upstream:
         conv_msgs = [m for m in ctx_msgs if isinstance(m, dict) and m.get('role') not in system_roles]
         # Pure plain-text / architect chat (no tools, no system/developer messages, no adapter_instructions):
         # never wrap in "external API request / tool_calls JSON" boilerplate, which triggers cloud refusal.
-        if not tools and not instructions and not sys_msgs and not (isinstance(context, dict) and context.get('response_format')):
+        resp_fmt = context.get('response_format') if isinstance(context, dict) else None
+        is_structured_fmt = isinstance(resp_fmt, dict) and resp_fmt.get('type') not in (None, 'text')
+        if not tools and not instructions and not sys_msgs and not is_structured_fmt:
             from .compat import _format_conversation_turns
             base = (
                 'The full message and attached materials are in api-context.json. '

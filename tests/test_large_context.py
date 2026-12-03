@@ -311,7 +311,12 @@ def test_guardrail_and_abort_events_report_clearly_without_penalizing_account(
 
 
 def test_plain_text_offload_omits_tool_json_wrapper():
-    ctx = {'messages': [{'role': 'user', 'content': '请分析以下代码差异：\n' + ('x' * 50000)}], 'tools': []}
+    ctx = {
+        'messages': [{'role': 'user', 'content': '请分析以下代码差异：\n' + ('x' * 50000)}],
+        'tools': [],
+        'response_format': {'type': 'text'},
+        'adapter_instructions': '',
+    }
     prompt = Upstream._offload_prompt(ctx, lambda p: p.encode('utf-8'))
     assert 'api-context.json' in prompt
     assert 'tool_calls' not in prompt
@@ -342,7 +347,12 @@ def test_content_filtered_error_returns_400_without_penalizing_account(gateway, 
 
 
 def test_plain_text_offload_omits_tool_json_wrapper():
-    ctx = {'messages': [{'role': 'user', 'content': '请分析以下代码差异：\n' + ('x' * 50000)}], 'tools': []}
+    ctx = {
+        'messages': [{'role': 'user', 'content': '请分析以下代码差异：\n' + ('x' * 50000)}],
+        'tools': [],
+        'response_format': {'type': 'text'},
+        'adapter_instructions': '',
+    }
     prompt = Upstream._offload_prompt(ctx, lambda p: p.encode('utf-8'))
     assert 'api-context.json' in prompt
     assert 'tool_calls' not in prompt
