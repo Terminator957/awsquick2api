@@ -288,6 +288,40 @@ class Upstream:
                 if len(encode_fn(header + body)) <= 58_000:
                     return header + body
             return base
+        ctx_msgs = context.get('messages') or [] if isinstance(context, dict) else []
+        tools = [] if continuation else (context.get('tools') or [] if isinstance(context, dict) else [])
+        instructions = '' if continuation else (context.get('adapter_instructions') or '' if isinstance(context, dict) else '')
+        system_roles = ('system',) if continuation else ('system', 'developer')
+        sys_msgs = [] if continuation else [
+            m for m in ctx_msgs if isinstance(m, dict) and m.get('role') in system_roles]
+        conv_msgs = [m for m in ctx_msgs if isinstance(m, dict) and m.get('role') not in system_roles]
+        # Pure plain-text / architect chat (no tools, no system/developer messages, no adapter_instructions):
+        # never wrap in "external API request / tool_calls JSON" boilerplate, which triggers cloud refusal.
+        if not tools and not instructions and not sys_msgs and not (isinstance(context, dict) and context.get('response_format')):
+            from .compat import _format_conversation_turns
+            base = (
+                'The full message and attached materials are in api-context.json. '
+                'Please read the attached content as needed and reply directly in normal text to the latest message.'
+            )
+            header = base + '\n\nInline excerpt:\n'
+            selected = []
+            for idx in range(len(conv_msgs) - 1, -1, -1):
+                limit = 16000 if idx >= len(conv_msgs) - 1 else 3000
+                copy = dict(conv_msgs[idx])
+                c = copy.get('content')
+                if isinstance(c, str) and len(c) > limit:
+                    copy['content'] = c[:limit // 2] + f'\n...[excerpt truncated {len(c) - limit} chars; full text in api-context.json]...\n' + c[-limit // 2:]
+                candidate = [copy] + selected
+                body = _format_conversation_turns(candidate)
+                if len(encode_fn(header + body)) <= 56_000:
+                    selected = candidate
+                else:
+                    break
+            if selected:
+                body = _format_conversation_turns(selected)
+                if len(encode_fn(header + body)) <= 58_000:
+                    return header + body
+            return base
         base = (
             'The complete API request is attached in api-context.json (messages preserve roles, order and tool call '
             'IDs; tools are external client functions). Follow system/developer messages and adapter_instructions, '
@@ -299,9 +333,6 @@ class Upstream:
         )
         if not isinstance(context, dict):
             return base
-        ctx_msgs = context.get('messages') or []
-        tools = [] if continuation else context.get('tools') or []
-        instructions = '' if continuation else context.get('adapter_instructions') or ''
         compact_tools = []
         for t in tools:
             fn = t.get('function', t) if isinstance(t, dict) else {}
@@ -319,10 +350,6 @@ class Upstream:
             compact_tools.append({'name': fn.get('name', ''),
                                   'description': (fn.get('description') or '')[:240],
                                   'parameters': compact_schema})
-        system_roles = ('system',) if continuation else ('system', 'developer')
-        sys_msgs = [] if continuation else [
-            m for m in ctx_msgs if isinstance(m, dict) and m.get('role') in system_roles]
-        conv_msgs = [m for m in ctx_msgs if isinstance(m, dict) and m.get('role') not in system_roles]
         if continuation:
             base = _CONTINUATION + '\nFull incremental messages are attached in api-context.json.'
             header = base + '\n\nINLINE SUMMARY (incremental messages only):\n'
